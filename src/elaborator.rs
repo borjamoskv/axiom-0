@@ -11,12 +11,22 @@ use core::fmt;
 
 #[cfg(test)]
 mod eliminator_tests;
+#[cfg(all(test, feature = "std"))]
+mod meta_tests;
 #[cfg(test)]
 mod tests;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     SharedExpression(ExprId),
+    /// A hole appeared where its type would have to be inferred. Holes are
+    /// accepted only in checking position, where the expected type is known.
+    CannotInferHole(ExprId),
+    /// A hole or inserted implicit argument was left undetermined by unification.
+    UnsolvedMeta {
+        expr: ExprId,
+        meta: crate::ast::MetaId,
+    },
     TypeMismatch {
         expr: ExprId,
         expected: String,
@@ -141,7 +151,9 @@ pub fn synthesize_with_turbine(
 ) -> Result<Elaboration, Error> {
     let env = neutral_environment(types.len());
     let mut checker = Checker::with_turbine(ast, turbine);
-    checker.synth(root, types.len(), &env, types)
+    let elaboration = checker.synth(root, types.len(), &env, types)?;
+    checker.require_solved_metas()?;
+    Ok(elaboration)
 }
 
 pub fn check_with_turbine(
@@ -153,13 +165,125 @@ pub fn check_with_turbine(
 ) -> Result<Elaboration, Error> {
     let env = neutral_environment(types.len());
     let mut checker = Checker::with_turbine(ast, turbine);
-    checker.check(root, expected, types.len(), &env, types)
+    let elaboration = checker.check(root, expected, types.len(), &env, types)?;
+    checker.require_solved_metas()?;
+    Ok(elaboration)
+}
+
+/// Occurs check for one assignment: whether a metavariable appears in a value
+/// once solutions and closure bodies are unfolded.
+///
+/// Closures are instantiated, so the holes and implicit arguments their bodies
+/// introduce are seen. A solved metavariable is unfolded even where its solution
+/// cannot be read back: the solution is still part of the term, and skipping it
+/// would let two holes be solved in terms of each other with no term at either end.
+#[cfg(feature = "std")]
+struct Occurs<'a> {
+    ast: &'a Ast,
+    turbine: &'a crate::turbine::TurbineEngine,
+    target: crate::ast::MetaId,
+    /// Solved metavariables being unfolded where `force` leaves them in place.
+    /// Meeting one again means the committed solutions are already circular.
+    unfolding: Vec<crate::ast::MetaId>,
+}
+
+#[cfg(feature = "std")]
+impl<'a> Occurs<'a> {
+    fn new(
+        ast: &'a Ast,
+        turbine: &'a crate::turbine::TurbineEngine,
+        target: crate::ast::MetaId,
+    ) -> Self {
+        Self {
+            ast,
+            turbine,
+            target,
+            unfolding: Vec::new(),
+        }
+    }
+
+    fn value(&mut self, val: &Value, depth: usize) -> bool {
+        match self.turbine.force(self.ast, val.clone()) {
+            Value::Meta(m, spine) => {
+                m == self.target
+                    || spine.iter().any(|arg| self.value(arg, depth))
+                    || self.unreadable_solution(m, depth)
+            }
+            Value::Succ(n) | Value::Refl(n) => self.value(&n, depth),
+            Value::IdType(ty, lhs, rhs) => {
+                self.value(&ty, depth) || self.value(&lhs, depth) || self.value(&rhs, depth)
+            }
+            Value::Pair(f, s) => self.value(&f, depth) || self.value(&s, depth),
+            Value::Sigma(_q, dom, cod) | Value::Pi(_, _q, dom, cod) => {
+                self.value(&dom, depth) || self.closure(cod, depth)
+            }
+            Value::Lam(_p, _q, clos) => self.closure(clos, depth),
+            Value::Neutral(neu) => self.neutral(&neu, depth),
+            Value::Unit
+            | Value::UnitType
+            | Value::NatType
+            | Value::Zero
+            | Value::Universe(_)
+            | Value::Bool
+            | Value::True
+            | Value::False => false,
+        }
+    }
+
+    fn closure(&mut self, closure: crate::eval::Closure, depth: usize) -> bool {
+        let var = Value::Neutral(crate::eval::Neutral::Var(Level(depth)));
+        let body = closure.instantiate(self.ast, var, Some(self.turbine));
+        self.value(&body, depth + 1)
+    }
+
+    /// `force` left `m` in place. If `m` is solved, search its solution directly.
+    fn unreadable_solution(&mut self, m: crate::ast::MetaId, depth: usize) -> bool {
+        let Some(solution) = self.turbine.solution_value(m) else {
+            return false;
+        };
+        if self.unfolding.contains(&m) {
+            return true;
+        }
+        // The solution lives in the context `m` was created under: keep fresh
+        // variables above it.
+        let depth = depth.max(self.turbine.meta_context_len(m).unwrap_or(0));
+        self.unfolding.push(m);
+        let found = self.value(&solution, depth);
+        self.unfolding.pop();
+        found
+    }
+
+    fn neutral(&mut self, neu: &crate::eval::Neutral, depth: usize) -> bool {
+        use crate::eval::Neutral;
+        match neu {
+            Neutral::Var(_) => false,
+            Neutral::Meta(m, spine) => self.value(&Value::Meta(*m, spine.clone()), depth),
+            Neutral::If(cond, conseq, alt) => {
+                self.neutral(cond, depth) || self.value(conseq, depth) || self.value(alt, depth)
+            }
+            Neutral::Ind(mot, z, s, tgt) => {
+                self.value(mot, depth)
+                    || self.value(z, depth)
+                    || self.value(s, depth)
+                    || self.neutral(tgt, depth)
+            }
+            Neutral::J(mot, base, tgt) => {
+                self.value(mot, depth) || self.value(base, depth) || self.neutral(tgt, depth)
+            }
+            Neutral::App(_plic, func, arg) => self.neutral(func, depth) || self.value(arg, depth),
+            Neutral::Fst(inner) | Neutral::Snd(inner) => self.neutral(inner, depth),
+        }
+    }
 }
 
 pub struct Checker<'a> {
     ast: &'a Ast,
     seen: Vec<bool>,
     turbine: Option<&'a crate::turbine::TurbineEngine>,
+    /// Holes and inserted implicit arguments this elaboration relies on, with
+    /// the expression that introduced each.
+    #[cfg(feature = "std")]
+    metas: Vec<(ExprId, crate::ast::MetaId)>,
 }
 
 impl<'a> Checker<'a> {
@@ -168,6 +292,8 @@ impl<'a> Checker<'a> {
             ast,
             seen: vec![false; ast.expression_count()],
             turbine: None,
+            #[cfg(feature = "std")]
+            metas: Vec::new(),
         }
     }
 
@@ -176,7 +302,26 @@ impl<'a> Checker<'a> {
             ast,
             seen: vec![false; ast.expression_count()],
             turbine: Some(turbine),
+            #[cfg(feature = "std")]
+            metas: Vec::new(),
         }
+    }
+
+    /// An elaboration is accepted only once unification has determined every
+    /// hole and implicit argument it introduced: an unsolved one stands for a
+    /// term nobody supplied, at whatever type was asked of it.
+    fn require_solved_metas(&self) -> Result<(), Error> {
+        #[cfg(feature = "std")]
+        if let Some(turbine) = self.turbine {
+            let unsolved = self
+                .metas
+                .iter()
+                .find(|(_, meta)| !turbine.is_solved(*meta));
+            if let Some(&(expr, meta)) = unsolved {
+                return Err(Error::UnsolvedMeta { expr, meta });
+            }
+        }
+        Ok(())
     }
 
     /// Unifies under one transaction so concurrent occurs checks cannot commit a cycle.
@@ -213,14 +358,20 @@ impl<'a> Checker<'a> {
                     .all(|(x, y)| Self::unify_in_transaction(ast, x, y, depth, turbine))
             }
             (Value::Meta(m, sp), val) | (val, Value::Meta(m, sp)) => {
-                if !turbine.has_meta(m) || Self::occurs_in_value(ast, m, &val, depth, turbine) {
-                    return false;
+                if Self::assign_meta(ast, m, &sp, &val, depth, turbine) {
+                    return true;
                 }
-                if turbine.solve_meta_in_transaction(m, val.clone()) {
-                    true
-                } else {
-                    let forced = turbine.force(ast, Value::Meta(m, sp));
-                    Self::unify_in_transaction(ast, &forced, &val, depth, turbine)
+                // Two distinct metavariables: the other orientation may be assignable.
+                match val {
+                    Value::Meta(other, other_sp) => Self::assign_meta(
+                        ast,
+                        other,
+                        &other_sp,
+                        &Value::Meta(m, sp),
+                        depth,
+                        turbine,
+                    ),
+                    _ => false,
                 }
             }
             (Value::Unit, Value::Unit) => true,
@@ -290,98 +441,80 @@ impl<'a> Checker<'a> {
             }
             (Value::Universe(u1), Value::Universe(u2)) => u1 == u2,
             (Value::Neutral(n1), Value::Neutral(n2)) => {
-                crate::eval::equiv_neu(ast, &n1, &n2, depth)
+                Self::unify_neutral(ast, &n1, &n2, depth, turbine)
             }
             _ => false,
         }
     }
 
+    /// Assigns `val` to the metavariable `m` occurring with spine `sp`.
+    ///
+    /// `force` left `m` in place, so it is unsolved, or solved but unreadable
+    /// under this spine; only the former can be assigned. The spine must be the
+    /// context `m` was created under, variable for variable: any other spine
+    /// admits several solutions, and committing to one of them fixes a term for
+    /// every instance from a single instance. The value must not lead back to
+    /// `m`, and must live in that context, which the commit itself enforces.
     #[cfg(feature = "std")]
-    fn occurs_in_value(
+    fn assign_meta(
         ast: &Ast,
-        target: crate::ast::MetaId,
+        m: crate::ast::MetaId,
+        sp: &[Value],
         val: &Value,
         depth: usize,
         turbine: &crate::turbine::TurbineEngine,
     ) -> bool {
-        let forced = turbine.force(ast, val.clone());
-        match forced {
-            Value::Meta(m, spine) => {
-                m == target
-                    || spine
-                        .iter()
-                        .any(|arg| Self::occurs_in_value(ast, target, arg, depth, turbine))
-            }
-            Value::Succ(n) | Value::Refl(n) => {
-                Self::occurs_in_value(ast, target, &n, depth, turbine)
-            }
-            Value::IdType(ty, lhs, rhs) => {
-                Self::occurs_in_value(ast, target, &ty, depth, turbine)
-                    || Self::occurs_in_value(ast, target, &lhs, depth, turbine)
-                    || Self::occurs_in_value(ast, target, &rhs, depth, turbine)
-            }
-            Value::Pair(f, s) => {
-                Self::occurs_in_value(ast, target, &f, depth, turbine)
-                    || Self::occurs_in_value(ast, target, &s, depth, turbine)
-            }
-            Value::Sigma(_q, dom, cod) | Value::Pi(_, _q, dom, cod) => {
-                if Self::occurs_in_value(ast, target, &dom, depth, turbine) {
-                    return true;
-                }
-                let var = Value::Neutral(crate::eval::Neutral::Var(Level(depth)));
-                let body = cod.instantiate(ast, var, Some(turbine));
-                Self::occurs_in_value(ast, target, &body, depth + 1, turbine)
-            }
-            Value::Lam(_p, _q, clos) => {
-                let var = Value::Neutral(crate::eval::Neutral::Var(Level(depth)));
-                let body = clos.instantiate(ast, var, Some(turbine));
-                Self::occurs_in_value(ast, target, &body, depth + 1, turbine)
-            }
-            Value::Neutral(neu) => Self::occurs_in_neutral(ast, target, &neu, depth, turbine),
-            Value::Unit
-            | Value::UnitType
-            | Value::NatType
-            | Value::Zero
-            | Value::Universe(_)
-            | Value::Bool
-            | Value::True
-            | Value::False => false,
+        if turbine.is_solved(m) || turbine.meta_context_len(m) != Some(sp.len()) {
+            return false;
         }
+        let in_creation_context = sp.iter().enumerate().all(|(level, entry)| {
+            matches!(
+                turbine.force(ast, entry.clone()),
+                Value::Neutral(crate::eval::Neutral::Var(Level(bound))) if bound == level
+            )
+        });
+        in_creation_context
+            && !Occurs::new(ast, turbine, m).value(val, depth)
+            && turbine.solve_meta_in_transaction(m, val.clone())
     }
 
+    /// Structural unification of stuck terms. Unlike `equiv_neu`, every
+    /// component goes through the solver: closures are instantiated with the
+    /// turbine, so the holes and implicit arguments inside them keep their
+    /// identity and their solutions.
     #[cfg(feature = "std")]
-    fn occurs_in_neutral(
+    fn unify_neutral(
         ast: &Ast,
-        target: crate::ast::MetaId,
-        neu: &crate::eval::Neutral,
+        n1: &crate::eval::Neutral,
+        n2: &crate::eval::Neutral,
         depth: usize,
         turbine: &crate::turbine::TurbineEngine,
     ) -> bool {
-        match neu {
-            crate::eval::Neutral::Var(_) => false,
-            crate::eval::Neutral::If(cond, conseq, alt) => {
-                Self::occurs_in_neutral(ast, target, cond, depth, turbine)
-                    || Self::occurs_in_value(ast, target, conseq, depth, turbine)
-                    || Self::occurs_in_value(ast, target, alt, depth, turbine)
+        use crate::eval::Neutral;
+        let unify = |a: &Value, b: &Value| Self::unify_in_transaction(ast, a, b, depth, turbine);
+        let unify_head = |a: &Neutral, b: &Neutral| Self::unify_neutral(ast, a, b, depth, turbine);
+        match (n1, n2) {
+            (Neutral::Var(l1), Neutral::Var(l2)) => l1 == l2,
+            (Neutral::Meta(m1, sp1), Neutral::Meta(m2, sp2)) => {
+                m1 == m2
+                    && sp1.len() == sp2.len()
+                    && sp1.iter().zip(sp2.iter()).all(|(a, b)| unify(a, b))
             }
-            crate::eval::Neutral::Ind(mot, z, s, tgt) => {
-                Self::occurs_in_value(ast, target, mot, depth, turbine)
-                    || Self::occurs_in_value(ast, target, z, depth, turbine)
-                    || Self::occurs_in_value(ast, target, s, depth, turbine)
-                    || Self::occurs_in_neutral(ast, target, tgt, depth, turbine)
+            (Neutral::If(c1, t1, e1), Neutral::If(c2, t2, e2)) => {
+                unify_head(c1, c2) && unify(t1, t2) && unify(e1, e2)
             }
-            crate::eval::Neutral::J(mot, base, tgt) => {
-                Self::occurs_in_value(ast, target, mot, depth, turbine)
-                    || Self::occurs_in_value(ast, target, base, depth, turbine)
-                    || Self::occurs_in_neutral(ast, target, tgt, depth, turbine)
+            (Neutral::App(p1, f1, a1), Neutral::App(p2, f2, a2)) => {
+                p1 == p2 && unify_head(f1, f2) && unify(a1, a2)
             }
-            crate::eval::Neutral::App(_plic, func, arg) => {
-                Self::occurs_in_neutral(ast, target, func, depth, turbine)
-                    || Self::occurs_in_value(ast, target, arg, depth, turbine)
+            (Neutral::Fst(inner1), Neutral::Fst(inner2))
+            | (Neutral::Snd(inner1), Neutral::Snd(inner2)) => unify_head(inner1, inner2),
+            (Neutral::Ind(m1, z1, s1, t1), Neutral::Ind(m2, z2, s2, t2)) => {
+                unify(m1, m2) && unify(z1, z2) && unify(s1, s2) && unify_head(t1, t2)
             }
-            crate::eval::Neutral::Fst(inner) | crate::eval::Neutral::Snd(inner) => {
-                Self::occurs_in_neutral(ast, target, inner, depth, turbine)
+            (Neutral::J(m1, b1, t1), Neutral::J(m2, b2, t2)) => {
+                unify(m1, m2) && unify(b1, b2) && unify_head(t1, t2)
             }
+            _ => false,
         }
     }
 
@@ -563,6 +696,23 @@ impl<'a> Checker<'a> {
             }
         }
 
+        // A hole is a term of the expected type, to be determined by unification.
+        // It is bound to one metavariable of its local context; `eval` reads the
+        // same binding, and the elaboration fails unless it ends up solved.
+        #[cfg(feature = "std")]
+        if let (Expr::Hole, Some(turbine)) = (&term, self.turbine) {
+            let Some(meta) = turbine.bind_hole(expr, env.len()) else {
+                return Err(Error::SharedExpression(expr));
+            };
+            self.metas.push((expr, meta));
+            let snap = crate::turbine::AtomicElabSnapshot::from_value(&expected, Quantity::Zero);
+            let _ = turbine.publish(expr, snap);
+            return Ok(Elaboration {
+                ty: expected,
+                usages: vec![],
+            });
+        }
+
         let elab = self.synth_term(expr, term, depth, env, types)?;
 
         let unified = self.convert(&elab.ty, &expected, depth);
@@ -658,19 +808,11 @@ impl<'a> Checker<'a> {
                 usages: vec![],
             }),
             Expr::Hole => {
+                // With the hosted solver a hole is handled by `check`, which knows
+                // its type. Here that type would be a second, untyped unknown.
                 #[cfg(feature = "std")]
-                if let Some(turbine) = self.turbine {
-                    let meta_ty_id = turbine.new_meta();
-                    let meta_val_id = turbine.new_meta();
-                    turbine
-                        .expr_to_meta
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(expr, meta_val_id);
-                    return Ok(Elaboration {
-                        ty: Value::Meta(meta_ty_id, Vec::new()),
-                        usages: vec![],
-                    });
+                if self.turbine.is_some() {
+                    return Err(Error::CannotInferHole(expr));
                 }
                 Err(Error::TypeMismatch {
                     expr,
@@ -678,20 +820,13 @@ impl<'a> Checker<'a> {
                     found: "?".into(),
                 })
             }
-            Expr::Meta(id) => {
-                #[cfg(feature = "std")]
-                if let Some(turbine) = self.turbine {
-                    return Ok(Elaboration {
-                        ty: turbine.force(self.ast, Value::Meta(id, Vec::new())),
-                        usages: vec![],
-                    });
-                }
-                Err(Error::TypeMismatch {
-                    expr,
-                    expected: "resolved term".into(),
-                    found: format!("Meta({:?})", id),
-                })
-            }
+            // A raw metavariable node records no type, so it cannot be checked
+            // against one. Holes are the only source-level way to introduce one.
+            Expr::Meta(id) => Err(Error::TypeMismatch {
+                expr,
+                expected: "resolved term".into(),
+                found: format!("Meta({:?})", id),
+            }),
             Expr::If { cond, conseq, alt } => {
                 let cond_elab = self.check(cond, Value::Bool, depth, env, types)?;
                 let conseq_elab = self.synth(conseq, depth, env, types)?;
@@ -743,11 +878,7 @@ impl<'a> Checker<'a> {
                 let body_elab = self.synth(body, depth, env, types)?;
                 if let Value::Sigma(_q, _, cod_closure) = body_elab.ty {
                     let body_val = eval(self.ast, body, env, self.turbine);
-                    let fst_val = match body_val {
-                        Value::Pair(first, _) => *first,
-                        Value::Neutral(n) => Value::Neutral(crate::eval::Neutral::Fst(Box::new(n))),
-                        other => other,
-                    };
+                    let fst_val = crate::eval::first_projection(self.ast, body_val, self.turbine);
                     Ok(Elaboration {
                         ty: cod_closure.instantiate(self.ast, fst_val, self.turbine),
                         usages: body_elab.usages,
@@ -868,7 +999,7 @@ impl<'a> Checker<'a> {
                         && plicity == crate::ast::Plicity::Explicit
                     {
                         if let Some(turbine) = self.turbine {
-                            let meta_val_id = turbine.new_meta();
+                            let meta_val_id = turbine.new_meta_in_context(env.len());
                             let meta_val = Value::Meta(meta_val_id, env.to_vec());
                             f_elab.ty = _cod.instantiate(self.ast, meta_val, self.turbine);
                             implicits_to_insert.push(meta_val_id);
@@ -898,11 +1029,13 @@ impl<'a> Checker<'a> {
                 #[cfg(feature = "std")]
                 if !implicits_to_insert.is_empty() {
                     if let Some(turbine) = self.turbine {
-                        turbine
-                            .inserted_implicits
-                            .write()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(expr, implicits_to_insert);
+                        self.metas
+                            .extend(implicits_to_insert.iter().map(|&meta| (expr, meta)));
+                        // `eval` re-applies these at every evaluation of this node,
+                        // so a second elaboration must not replace them.
+                        if !turbine.bind_inserted_implicits(expr, implicits_to_insert) {
+                            return Err(Error::SharedExpression(expr));
+                        }
                     }
                 }
 

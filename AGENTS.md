@@ -19,4 +19,7 @@
 - **Stack-Frame Bounding:** Keep `Checker::synth_term` stack frames minimal by delegating deep inductive and identity synthesis to helper functions (`synth_ind`, `synth_j`) to prevent debug build stack overflows.
 - **Erasure Discrimination:** Distinguish computational `Unit` from `RuntimeTerm::Erased` witnesses; reindex De Bruijn levels via level mappings when eliminating $\mathcal{Q}=0$ binders.
 - **Cache-Line Alignment:** Maintain `#[repr(align(64))]` on `SeqlockCell` to ensure zero false sharing under Apple Silicon M-Series hardware.
+- **Scope-Locked Metavariables:** Assign a metavariable only at the spine of its creation context and only to a value that lives in that context; `TurbineEngine::force` must not read a solution back where a level it mentions is bound to anything else.
+- **No Unsolved Metavariables:** `synthesize_with_turbine` and `check_with_turbine` must fail with `UnsolvedMeta` while any hole or inserted implicit argument is undetermined. Holes are accepted only in checking position and bound once per engine.
+- **Stuck Eliminators:** Eliminating a metavariable yields a `Neutral::Meta` head, never the scrutinee; unification compares stuck terms through the solver (`unify_neutral`), not through `equiv_neu`.
 

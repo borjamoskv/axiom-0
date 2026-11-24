@@ -242,7 +242,135 @@ impl core::error::Error for TurbineWriteError {
 const UNBOUND_ARENA: usize = usize::MAX;
 
 #[cfg(feature = "std")]
+use crate::ast::{Level, MetaId, Plicity};
+#[cfg(feature = "std")]
+use crate::eval::Neutral;
+#[cfg(feature = "std")]
+use std::collections::{HashMap, HashSet, hash_map::Entry};
+#[cfg(feature = "std")]
 use std::sync::{Mutex, RwLock};
+
+/// Hosted state of one metavariable.
+#[cfg(feature = "std")]
+struct MetaEntry {
+    /// Length of the local context the metavariable was created under. The first
+    /// `ctx_len` spine entries of an occurrence instantiate that context.
+    ctx_len: usize,
+    solution: Option<MetaSolution>,
+}
+
+/// A committed solution, expressed in the context its metavariable was created under.
+#[cfg(feature = "std")]
+#[derive(Clone)]
+struct MetaSolution {
+    value: Value,
+    /// Context levels the value mentions, ascending. Empty for a closed value.
+    free_levels: Vec<usize>,
+}
+
+/// Variable levels and metavariables a value mentions structurally: through
+/// constructors, spines and closure environments.
+///
+/// A closure body reaches free variables only through its environment, so no
+/// level is missed. A closure captures its whole environment, used or not, so
+/// the levels may over-approximate; callers only reject on them.
+///
+/// Metavariables are different: a hole or an inserted implicit argument inside
+/// a closure body becomes a metavariable only when that body is evaluated, so
+/// `metas` is complete only for a value in which no closure was crossed.
+#[cfg(feature = "std")]
+#[derive(Default)]
+struct Mentions {
+    levels: Vec<usize>,
+    metas: Vec<MetaId>,
+    /// A closure was crossed; its body is opaque to this walk.
+    closures: bool,
+}
+
+#[cfg(feature = "std")]
+impl Mentions {
+    fn of(value: &Value) -> Self {
+        let mut mentions = Self::default();
+        mentions.value(value);
+        mentions.levels.sort_unstable();
+        mentions.levels.dedup();
+        mentions
+    }
+
+    fn values(&mut self, values: &[Value]) {
+        for value in values {
+            self.value(value);
+        }
+    }
+
+    fn value(&mut self, value: &Value) {
+        match value {
+            Value::Unit
+            | Value::UnitType
+            | Value::NatType
+            | Value::Zero
+            | Value::Universe(_)
+            | Value::Bool
+            | Value::True
+            | Value::False => {}
+            Value::Succ(inner) | Value::Refl(inner) => self.value(inner),
+            Value::Pair(first, second) => {
+                self.value(first);
+                self.value(second);
+            }
+            Value::IdType(ty, lhs, rhs) => {
+                self.value(ty);
+                self.value(lhs);
+                self.value(rhs);
+            }
+            Value::Pi(_, _, domain, closure) | Value::Sigma(_, domain, closure) => {
+                self.value(domain);
+                self.values(&closure.env);
+                self.closures = true;
+            }
+            Value::Lam(_, _, closure) => {
+                self.values(&closure.env);
+                self.closures = true;
+            }
+            Value::Meta(meta, spine) => {
+                self.metas.push(*meta);
+                self.values(spine);
+            }
+            Value::Neutral(neutral) => self.neutral(neutral),
+        }
+    }
+
+    fn neutral(&mut self, neutral: &Neutral) {
+        match neutral {
+            Neutral::Var(level) => self.levels.push(level.0),
+            Neutral::Meta(meta, spine) => {
+                self.metas.push(*meta);
+                self.values(spine);
+            }
+            Neutral::If(cond, conseq, alt) => {
+                self.neutral(cond);
+                self.value(conseq);
+                self.value(alt);
+            }
+            Neutral::Ind(mot, z, s, target) => {
+                self.value(mot);
+                self.value(z);
+                self.value(s);
+                self.neutral(target);
+            }
+            Neutral::J(mot, base, target) => {
+                self.value(mot);
+                self.value(base);
+                self.neutral(target);
+            }
+            Neutral::App(_, function, argument) => {
+                self.neutral(function);
+                self.value(argument);
+            }
+            Neutral::Fst(inner) | Neutral::Snd(inner) => self.neutral(inner),
+        }
+    }
+}
 
 /// Parallel elaboration and atomic telemetry for exactly one AST arena.
 ///
@@ -255,15 +383,17 @@ pub struct TurbineEngine {
     arena: AtomicUsize,
     slots: Vec<SeqlockCell<usize, 4>>,
     #[cfg(feature = "std")]
-    meta_ctx: RwLock<Vec<Option<Value>>>,
+    meta_ctx: RwLock<Vec<MetaEntry>>,
     /// Serializes occurs checks and commits across a complete unification.
     #[cfg(feature = "std")]
     pub(crate) unification: Mutex<()>,
+    /// The metavariable each elaborated hole stands for. The checker binds a
+    /// hole at most once per engine, so every evaluation sees the same one.
     #[cfg(feature = "std")]
-    pub expr_to_meta: RwLock<std::collections::HashMap<crate::ast::ExprId, crate::ast::MetaId>>,
+    pub expr_to_meta: RwLock<HashMap<ExprId, MetaId>>,
+    /// The implicit arguments inserted at each application, bound at most once.
     #[cfg(feature = "std")]
-    pub inserted_implicits:
-        RwLock<std::collections::HashMap<crate::ast::ExprId, Vec<crate::ast::MetaId>>>,
+    pub inserted_implicits: RwLock<HashMap<ExprId, Vec<MetaId>>>,
 }
 
 impl TurbineEngine {
@@ -285,9 +415,9 @@ impl TurbineEngine {
             #[cfg(feature = "std")]
             unification: Mutex::new(()),
             #[cfg(feature = "std")]
-            expr_to_meta: RwLock::new(std::collections::HashMap::new()),
+            expr_to_meta: RwLock::new(HashMap::new()),
             #[cfg(feature = "std")]
-            inserted_implicits: RwLock::new(std::collections::HashMap::new()),
+            inserted_implicits: RwLock::new(HashMap::new()),
         }
     }
 
@@ -300,68 +430,190 @@ impl TurbineEngine {
         engine
     }
 
-    /// Instantiates a new metavariable.
+    /// Instantiates a new metavariable of the empty context.
     #[cfg(feature = "std")]
-    pub fn new_meta(&self) -> crate::ast::MetaId {
+    pub fn new_meta(&self) -> MetaId {
+        self.new_meta_in_context(0)
+    }
+
+    /// Instantiates a new metavariable under a local context of `ctx_len` variables.
+    ///
+    /// An occurrence is written `Value::Meta(id, spine)`; its first `ctx_len`
+    /// spine entries are the values of that context where the occurrence is
+    /// evaluated, and any further entries are arguments it was applied to.
+    #[cfg(feature = "std")]
+    pub fn new_meta_in_context(&self, ctx_len: usize) -> MetaId {
         let mut ctx = self.meta_ctx.write().unwrap_or_else(|e| e.into_inner());
         let id = ctx.len();
-        ctx.push(None);
-        crate::ast::MetaId(id)
+        ctx.push(MetaEntry {
+            ctx_len,
+            solution: None,
+        });
+        MetaId(id)
     }
 
     /// Resolves a metavariable with a value if it is currently unsolved.
     ///
-    /// Returns `true` if `meta` was unbound and is now bound to `value`, or
-    /// `false` if another caller already bound `meta` or the ID is unknown.
+    /// Returns `true` if `meta` was unbound and is now bound to `value`. Returns
+    /// `false` if the ID is unknown, if another caller already bound `meta`, if
+    /// `value` mentions a variable outside the context `meta` was created under,
+    /// or if `value` could lead back to `meta`.
+    ///
+    /// This entry point has no AST, so it cannot evaluate a closure body to see
+    /// which metavariables it introduces. It therefore refuses any value that
+    /// contains a function, Pi or Sigma, directly or through the solution of a
+    /// metavariable it mentions. `Checker::unify` assigns those after a check
+    /// that does evaluate them.
     #[cfg(feature = "std")]
-    pub fn solve_meta(&self, meta: crate::ast::MetaId, value: Value) -> bool {
+    pub fn solve_meta(&self, meta: MetaId, value: Value) -> bool {
         let _transaction = self.unification.lock().unwrap_or_else(|e| e.into_inner());
-        self.solve_meta_in_transaction(meta, value)
+        !self.may_reach_meta(&value, meta) && self.solve_meta_in_transaction(meta, value)
     }
 
+    /// Whether `meta` exists and has been assigned a solution.
     #[cfg(feature = "std")]
-    pub(crate) fn has_meta(&self, meta: crate::ast::MetaId) -> bool {
-        meta.0
-            < self
-                .meta_ctx
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .len()
+    pub fn is_solved(&self, meta: MetaId) -> bool {
+        self.meta_ctx
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(meta.0)
+            .is_some_and(|entry| entry.solution.is_some())
+    }
+
+    /// Length of the local context `meta` was created under.
+    #[cfg(feature = "std")]
+    pub(crate) fn meta_context_len(&self, meta: MetaId) -> Option<usize> {
+        self.meta_ctx
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(meta.0)
+            .map(|entry| entry.ctx_len)
+    }
+
+    /// The solution committed for `meta`, in the context `meta` was created under.
+    #[cfg(feature = "std")]
+    pub(crate) fn solution_value(&self, meta: MetaId) -> Option<Value> {
+        self.meta_ctx
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(meta.0)
+            .and_then(|entry| Some(entry.solution.as_ref()?.value.clone()))
+    }
+
+    /// Whether `value` could lead back to `target`, judged without an AST.
+    ///
+    /// Follows spines, closure environments and the solutions of mentioned
+    /// metavariables. A closure body cannot be inspected from here, so crossing
+    /// one counts as reaching `target`.
+    #[cfg(feature = "std")]
+    fn may_reach_meta(&self, value: &Value, target: MetaId) -> bool {
+        let mut pending = vec![value.clone()];
+        let mut visited = HashSet::new();
+        while let Some(value) = pending.pop() {
+            let mentions = Mentions::of(&value);
+            if mentions.closures || mentions.metas.contains(&target) {
+                return true;
+            }
+            for meta in mentions.metas {
+                if visited.insert(meta) {
+                    pending.extend(self.solution_value(meta));
+                }
+            }
+        }
+        false
     }
 
     /// The caller holds `unification` until checking and committing have finished.
+    ///
+    /// Commits only a value that lives in the context `meta` was created under:
+    /// a variable bound anywhere else would be a different variable, or none,
+    /// wherever the solution is read back.
     #[cfg(feature = "std")]
-    pub(crate) fn solve_meta_in_transaction(&self, meta: crate::ast::MetaId, value: Value) -> bool {
+    pub(crate) fn solve_meta_in_transaction(&self, meta: MetaId, value: Value) -> bool {
+        let free_levels = Mentions::of(&value).levels;
         let mut ctx = self.meta_ctx.write().unwrap_or_else(|e| e.into_inner());
         match ctx.get_mut(meta.0) {
-            Some(slot @ None) => {
-                *slot = Some(value);
+            Some(entry)
+                if entry.solution.is_none()
+                    && free_levels.iter().all(|&level| level < entry.ctx_len) =>
+            {
+                entry.solution = Some(MetaSolution { value, free_levels });
                 true
             }
-            Some(Some(_)) | None => false,
+            _ => false,
+        }
+    }
+
+    /// Binds a hole to a fresh metavariable of its local context.
+    ///
+    /// Returns `None` if the hole is already bound. The binding is shared by
+    /// every evaluation through this engine, so a second elaboration rebinding
+    /// it would split one hole across two metavariables.
+    #[cfg(feature = "std")]
+    pub(crate) fn bind_hole(&self, hole: ExprId, ctx_len: usize) -> Option<MetaId> {
+        let mut holes = self.expr_to_meta.write().unwrap_or_else(|e| e.into_inner());
+        match holes.entry(hole) {
+            Entry::Occupied(_) => None,
+            Entry::Vacant(slot) => Some(*slot.insert(self.new_meta_in_context(ctx_len))),
+        }
+    }
+
+    /// Records the implicit arguments inserted at an application.
+    ///
+    /// Returns `false`, recording nothing, if that application already has some.
+    #[cfg(feature = "std")]
+    pub(crate) fn bind_inserted_implicits(&self, application: ExprId, metas: Vec<MetaId>) -> bool {
+        let mut inserted = self
+            .inserted_implicits
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        match inserted.entry(application) {
+            Entry::Occupied(_) => false,
+            Entry::Vacant(slot) => {
+                slot.insert(metas);
+                true
+            }
         }
     }
 
     /// Forces a value, substituting solved metavariables recursively at the head.
+    ///
+    /// A solution is expressed in the context its metavariable was created
+    /// under, and is read back only where the occurrence binds each context
+    /// level the solution mentions to that same level. A closed solution is
+    /// therefore usable anywhere. Any other occurrence stays a metavariable:
+    /// instantiating it would need a substitution this kernel does not perform.
     #[cfg(feature = "std")]
-    pub fn force(&self, _ast: &Ast, val: Value) -> Value {
-        match val {
-            Value::Meta(id, spine) => {
-                let solution = self
-                    .meta_ctx
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(id.0)
-                    .cloned()
-                    .flatten();
-                if let Some(sol) = solution {
-                    self.force(_ast, sol)
-                } else {
-                    Value::Meta(id, spine)
-                }
-            }
-            _ => val,
+    pub fn force(&self, ast: &Ast, val: Value) -> Value {
+        let Value::Meta(id, spine) = val else {
+            return val;
+        };
+        // Copy the solution out: applying it below re-enters the evaluator.
+        let solved = self
+            .meta_ctx
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id.0)
+            .and_then(|entry| Some((entry.ctx_len, entry.solution.clone()?)));
+        let Some((ctx_len, solution)) = solved else {
+            return Value::Meta(id, spine);
+        };
+        let readable = solution.free_levels.iter().all(|&level| {
+            spine.get(level).is_some_and(|entry| {
+                matches!(
+                    self.force(ast, entry.clone()),
+                    Value::Neutral(Neutral::Var(Level(bound))) if bound == level
+                )
+            })
+        });
+        if !readable {
+            return Value::Meta(id, spine);
         }
+        let mut forced = solution.value;
+        for argument in spine.into_iter().skip(ctx_len) {
+            forced = crate::eval::apply(ast, Plicity::Explicit, forced, argument, Some(self));
+        }
+        self.force(ast, forced)
     }
 
     /// Number of atomic slots in the turbine.

@@ -57,6 +57,12 @@ Sources are [Cargo.toml](Cargo.toml), [lib.rs](src/lib.rs), [elaborator.rs](src/
 
 Hosted metavariable state uses `RwLock` and a unification `Mutex`. Parallel batch workers use scoped standard-library threads. These facilities have a separate synchronization path from the snapshot slots.
 
+Metavariables are locked to the scope that created them. Each one records the length of its local context, and every occurrence carries the environment it is evaluated under as its spine. Unification assigns a metavariable only at the spine of its creation context, where each context level is bound to itself, and only to a value whose free variables lie in that context and that does not lead back to the metavariable. `TurbineEngine::force` reads a solution back only where the occurrence binds every level the solution mentions to that same level. A closed solution is therefore readable anywhere, and any other occurrence stays stuck. The kernel has no substitution on values, so a solution that mentions bound variables is not instantiated under a different environment. Programs that need that are rejected.
+
+The occurs check evaluates closure bodies, because a hole inside one becomes a metavariable only when the body runs, and it searches the solution of a metavariable even where that solution cannot be read back. Without the second step two holes can be solved in terms of each other. `TurbineEngine::solve_meta` assigns without an AST, cannot evaluate a body, and therefore refuses any value that contains a function, Pi or Sigma.
+
+A hole is accepted only in checking position, where its type is the expected one, and is bound to one metavariable per engine. The implicit arguments inserted at an application are bound the same way. Elaborating an expression that carries such a binding a second time through the same engine returns `SharedExpression`. `synthesize_with_turbine` and `check_with_turbine` return `UnsolvedMeta` when a hole or an inserted implicit argument is still undetermined after the root is accepted. Eliminating a metavariable produces a stuck term with a `Neutral::Meta` head, and unification compares stuck terms through the solver. Raw `Expr::Meta` nodes record no type and are rejected by the checker. Variable usage inside a metavariable solution is not counted against QTT quantities.
+
 ## Snapshot protocol and progress
 
 ```mermaid
@@ -128,7 +134,7 @@ QTT checks run on CPU0 before the SMP test. This firmware does not demonstrate p
 | --- | --- |
 | Quantities, plicity, dependent eliminators, equivalence | [elaborator/tests.rs](src/elaborator/tests.rs), [eliminator_tests.rs](src/elaborator/eliminator_tests.rs), QTT and eliminator guest checks |
 | Erasure or C99 representation | [erasure/tests.rs](src/erasure/tests.rs), guest argument/proof erasure and natural-recursion checks |
-| Metavariable solving | Hosted cyclic-occurs and concurrent-solution regressions in [erasure/tests.rs](src/erasure/tests.rs), hosted integration suites selected by Cargo |
+| Metavariable solving | Hosted scope, unsolved-hole and stuck-eliminator regressions in [meta_tests.rs](src/elaborator/meta_tests.rs), cyclic-occurs and concurrent-solution regressions in [erasure/tests.rs](src/erasure/tests.rs), hosted integration suites selected by Cargo |
 | Snapshot protocol or atomic ordering | Unit tests in [seqlock.rs](src/seqlock.rs), guest sequential snapshots, telemetry and SMP checks |
 | Boot, linker, allocator, semihosting or runner | Firmware build, single-vCPU execution, SMP execution and deliberate panic control |
 | Feature gates | Root checks with defaults and without defaults, bare-metal library build and firmware build |
