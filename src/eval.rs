@@ -109,13 +109,7 @@ pub fn eval(
             Box::new(eval(ast, second, env, turbine)),
         ),
         Expr::Fst(body) => first_projection(ast, eval(ast, body, env, turbine), turbine),
-        Expr::Snd(body) => match scrutinee(ast, eval(ast, body, env, turbine), turbine) {
-            Value::Pair(_, s) => *s,
-            other => match stuck_head(other) {
-                Ok(head) => Value::Neutral(Neutral::Snd(Box::new(head))),
-                Err(other) => other,
-            },
-        },
+        Expr::Snd(body) => second_projection(ast, eval(ast, body, env, turbine), turbine),
         Expr::Universe(level) => Value::Universe(level),
         Expr::Pi {
             plicity,
@@ -390,6 +384,67 @@ pub(crate) fn first_projection(
             Ok(head) => Value::Neutral(Neutral::Fst(Box::new(head))),
             Err(other) => other,
         },
+    }
+}
+
+fn second_projection(
+    ast: &Ast,
+    pair: Value,
+    turbine: Option<&crate::turbine::TurbineEngine>,
+) -> Value {
+    match scrutinee(ast, pair, turbine) {
+        Value::Pair(_, second) => *second,
+        other => match stuck_head(other) {
+            Ok(head) => Value::Neutral(Neutral::Snd(Box::new(head))),
+            Err(other) => other,
+        },
+    }
+}
+
+/// Brings a value back to head normal form after metavariables were solved.
+///
+/// A term stuck on a metavariable stays as it was built when that metavariable
+/// is solved later: nothing re-runs its eliminators. This does, at the head
+/// only, with the reductions evaluation itself uses.
+#[cfg(feature = "std")]
+pub(crate) fn renormalise(
+    ast: &Ast,
+    value: Value,
+    turbine: &crate::turbine::TurbineEngine,
+) -> Value {
+    match value {
+        Value::Neutral(neutral) => renormalise_neutral(ast, neutral, turbine),
+        other => turbine.force(ast, other),
+    }
+}
+
+#[cfg(feature = "std")]
+fn renormalise_neutral(
+    ast: &Ast,
+    neutral: Neutral,
+    turbine: &crate::turbine::TurbineEngine,
+) -> Value {
+    let head = |head: Neutral| renormalise_neutral(ast, head, turbine);
+    match neutral {
+        Neutral::Var(level) => Value::Neutral(Neutral::Var(level)),
+        Neutral::Meta(meta, spine) => turbine.force(ast, Value::Meta(meta, spine)),
+        Neutral::App(plicity, function, argument) => {
+            apply(ast, plicity, head(*function), *argument, Some(turbine))
+        }
+        Neutral::Fst(pair) => first_projection(ast, head(*pair), Some(turbine)),
+        Neutral::Snd(pair) => second_projection(ast, head(*pair), Some(turbine)),
+        Neutral::If(cond, conseq, alt) => match head(*cond) {
+            Value::True => *conseq,
+            Value::False => *alt,
+            other => match stuck_head(other) {
+                Ok(head) => Value::Neutral(Neutral::If(Box::new(head), conseq, alt)),
+                Err(other) => other,
+            },
+        },
+        Neutral::Ind(mot, z, s, target) => {
+            eval_ind(ast, *mot, *z, *s, head(*target), Some(turbine))
+        }
+        Neutral::J(mot, base, target) => eval_j(ast, *mot, *base, head(*target), Some(turbine)),
     }
 }
 

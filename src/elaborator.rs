@@ -174,17 +174,21 @@ pub fn check_with_turbine(
 /// once solutions and closure bodies are unfolded.
 ///
 /// Closures are instantiated, so the holes and implicit arguments their bodies
-/// introduce are seen. A solved metavariable is unfolded even where its solution
-/// cannot be read back: the solution is still part of the term, and skipping it
-/// would let two holes be solved in terms of each other with no term at either end.
+/// introduce are seen. The solution of a solved metavariable is searched
+/// directly, whether or not `force` could read it back at that occurrence: it
+/// is part of the term either way, and skipping an unreadable one would let two
+/// holes be solved in terms of each other with no term at either end.
 #[cfg(feature = "std")]
 struct Occurs<'a> {
     ast: &'a Ast,
     turbine: &'a crate::turbine::TurbineEngine,
     target: crate::ast::MetaId,
-    /// Solved metavariables being unfolded where `force` leaves them in place.
-    /// Meeting one again means the committed solutions are already circular.
+    /// Solved metavariables whose solutions are being searched. Meeting one
+    /// again means the committed solutions are already circular.
     unfolding: Vec<crate::ast::MetaId>,
+    /// Solved metavariables whose solutions do not lead to the target, so a
+    /// solution shared by many occurrences is searched once.
+    clean: std::collections::HashSet<crate::ast::MetaId>,
 }
 
 #[cfg(feature = "std")]
@@ -199,26 +203,27 @@ impl<'a> Occurs<'a> {
             turbine,
             target,
             unfolding: Vec::new(),
+            clean: std::collections::HashSet::new(),
         }
     }
 
     fn value(&mut self, val: &Value, depth: usize) -> bool {
-        match self.turbine.force(self.ast, val.clone()) {
+        match val {
             Value::Meta(m, spine) => {
-                m == self.target
+                *m == self.target
                     || spine.iter().any(|arg| self.value(arg, depth))
-                    || self.unreadable_solution(m, depth)
+                    || self.solution(*m, depth)
             }
-            Value::Succ(n) | Value::Refl(n) => self.value(&n, depth),
+            Value::Succ(n) | Value::Refl(n) => self.value(n, depth),
             Value::IdType(ty, lhs, rhs) => {
-                self.value(&ty, depth) || self.value(&lhs, depth) || self.value(&rhs, depth)
+                self.value(ty, depth) || self.value(lhs, depth) || self.value(rhs, depth)
             }
-            Value::Pair(f, s) => self.value(&f, depth) || self.value(&s, depth),
+            Value::Pair(f, s) => self.value(f, depth) || self.value(s, depth),
             Value::Sigma(_q, dom, cod) | Value::Pi(_, _q, dom, cod) => {
-                self.value(&dom, depth) || self.closure(cod, depth)
+                self.value(dom, depth) || self.closure(cod, depth)
             }
             Value::Lam(_p, _q, clos) => self.closure(clos, depth),
-            Value::Neutral(neu) => self.neutral(&neu, depth),
+            Value::Neutral(neu) => self.neutral(neu, depth),
             Value::Unit
             | Value::UnitType
             | Value::NatType
@@ -230,14 +235,19 @@ impl<'a> Occurs<'a> {
         }
     }
 
-    fn closure(&mut self, closure: crate::eval::Closure, depth: usize) -> bool {
+    fn closure(&mut self, closure: &crate::eval::Closure, depth: usize) -> bool {
         let var = Value::Neutral(crate::eval::Neutral::Var(Level(depth)));
-        let body = closure.instantiate(self.ast, var, Some(self.turbine));
+        let body = closure
+            .clone()
+            .instantiate(self.ast, var, Some(self.turbine));
         self.value(&body, depth + 1)
     }
 
-    /// `force` left `m` in place. If `m` is solved, search its solution directly.
-    fn unreadable_solution(&mut self, m: crate::ast::MetaId, depth: usize) -> bool {
+    /// Searches the committed solution of `m`, if it has one.
+    fn solution(&mut self, m: crate::ast::MetaId, depth: usize) -> bool {
+        if self.clean.contains(&m) {
+            return false;
+        }
         let Some(solution) = self.turbine.solution_value(m) else {
             return false;
         };
@@ -250,6 +260,9 @@ impl<'a> Occurs<'a> {
         self.unfolding.push(m);
         let found = self.value(&solution, depth);
         self.unfolding.pop();
+        if !found {
+            self.clean.insert(m);
+        }
         found
     }
 
@@ -257,7 +270,11 @@ impl<'a> Occurs<'a> {
         use crate::eval::Neutral;
         match neu {
             Neutral::Var(_) => false,
-            Neutral::Meta(m, spine) => self.value(&Value::Meta(*m, spine.clone()), depth),
+            Neutral::Meta(m, spine) => {
+                *m == self.target
+                    || spine.iter().any(|arg| self.value(arg, depth))
+                    || self.solution(*m, depth)
+            }
             Neutral::If(cond, conseq, alt) => {
                 self.neutral(cond, depth) || self.value(conseq, depth) || self.value(alt, depth)
             }
@@ -276,14 +293,35 @@ impl<'a> Occurs<'a> {
     }
 }
 
+/// What a value is, as far as universe levels are concerned.
+#[cfg(feature = "std")]
+enum Sort {
+    /// A type living in the universe of this level, and so in every larger one.
+    Type(u32),
+    /// An inhabitant of a type that is not a universe.
+    Term,
+    Unknown,
+}
+
+/// A hole or inserted implicit argument one elaboration relies on.
+#[cfg(feature = "std")]
+struct MetaRecord {
+    /// Expression that introduced the metavariable.
+    expr: ExprId,
+    meta: crate::ast::MetaId,
+    /// Types of the local context it was created under.
+    context: Vec<Value>,
+    /// Type expected of it in that context.
+    expected: Value,
+}
+
 pub struct Checker<'a> {
     ast: &'a Ast,
     seen: Vec<bool>,
     turbine: Option<&'a crate::turbine::TurbineEngine>,
-    /// Holes and inserted implicit arguments this elaboration relies on, with
-    /// the expression that introduced each.
+    /// Holes and inserted implicit arguments this elaboration relies on.
     #[cfg(feature = "std")]
-    metas: Vec<(ExprId, crate::ast::MetaId)>,
+    metas: Vec<MetaRecord>,
 }
 
 impl<'a> Checker<'a> {
@@ -308,20 +346,241 @@ impl<'a> Checker<'a> {
     }
 
     /// An elaboration is accepted only once unification has determined every
-    /// hole and implicit argument it introduced: an unsolved one stands for a
-    /// term nobody supplied, at whatever type was asked of it.
+    /// hole and implicit argument it introduced, each within its own type.
+    ///
+    /// An unsolved one stands for a term nobody supplied, at whatever type was
+    /// asked of it. A solved one can still be wrong in one way. Unification is
+    /// untyped and relies on both sides having the same type, and the only
+    /// subsumption in this kernel is cumulativity: a type of a small universe is
+    /// accepted where a larger one is expected. A metavariable declared in
+    /// `Universe(l)` can therefore be compared, and solved, at a larger universe,
+    /// so its solution is required to be a type of level at most `l`.
+    ///
+    /// The declared type is renormalised first, because it may have been stuck
+    /// on a metavariable solved since. One that is still stuck on a metavariable
+    /// could be a universe of any level: there only a type of level 0, which
+    /// every universe contains, or a term that is no type at all, is accepted.
     fn require_solved_metas(&self) -> Result<(), Error> {
         #[cfg(feature = "std")]
         if let Some(turbine) = self.turbine {
-            let unsolved = self
-                .metas
-                .iter()
-                .find(|(_, meta)| !turbine.is_solved(*meta));
-            if let Some(&(expr, meta)) = unsolved {
-                return Err(Error::UnsolvedMeta { expr, meta });
+            for record in &self.metas {
+                if !turbine.is_solved(record.meta) {
+                    return Err(Error::UnsolvedMeta {
+                        expr: record.expr,
+                        meta: record.meta,
+                    });
+                }
+            }
+            for record in &self.metas {
+                let Some(solution) = turbine.solution_value(record.meta) else {
+                    continue;
+                };
+                let expected = crate::eval::renormalise(self.ast, record.expected.clone(), turbine);
+                // A term compared only at this exact type: nothing to lift.
+                if Self::is_plain_type(&expected) {
+                    continue;
+                }
+                let sort = self.sort_of(&solution, &record.context, turbine);
+                let fits = match (&expected, &sort) {
+                    (Value::Universe(level), Sort::Type(found)) => found <= level,
+                    (Value::Universe(_), _) => false,
+                    (_, Sort::Type(0) | Sort::Term) => true,
+                    _ => false,
+                };
+                if !fits {
+                    return Err(Error::TypeMismatch {
+                        expr: record.expr,
+                        expected: format!("{:?}", expected),
+                        found: match sort {
+                            Sort::Type(found) => format!("{:?}", Value::Universe(found)),
+                            Sort::Term | Sort::Unknown => format!("{:?}", solution),
+                        },
+                    });
+                }
             }
         }
         Ok(())
+    }
+
+    /// Whether a type in head normal form is certainly not a universe: a
+    /// canonical type former, or a type stuck on a variable. Variables are
+    /// abstract throughout an elaboration, so such a type never becomes one.
+    #[cfg(feature = "std")]
+    fn is_plain_type(ty: &Value) -> bool {
+        use crate::eval::Neutral;
+        fn stuck_on_variable(neutral: &Neutral) -> bool {
+            match neutral {
+                Neutral::Var(_) => true,
+                Neutral::Meta(..) => false,
+                Neutral::App(_, head, _)
+                | Neutral::Fst(head)
+                | Neutral::Snd(head)
+                | Neutral::If(head, _, _)
+                | Neutral::Ind(_, _, _, head)
+                | Neutral::J(_, _, head) => stuck_on_variable(head),
+            }
+        }
+        match ty {
+            Value::NatType
+            | Value::Bool
+            | Value::UnitType
+            | Value::Pi(..)
+            | Value::Sigma(..)
+            | Value::IdType(..) => true,
+            Value::Neutral(neutral) => stuck_on_variable(neutral),
+            _ => false,
+        }
+    }
+
+    /// Classifies an inhabitant by its type.
+    #[cfg(feature = "std")]
+    fn sort_of_inhabitant(&self, ty: Value, turbine: &crate::turbine::TurbineEngine) -> Sort {
+        match crate::eval::renormalise(self.ast, ty, turbine) {
+            Value::Universe(level) => Sort::Type(level),
+            ty if Self::is_plain_type(&ty) => Sort::Term,
+            _ => Sort::Unknown,
+        }
+    }
+
+    /// Classifies a value in a context given by the types of its variables:
+    /// a type with its least universe level, or a term that is no type.
+    #[cfg(feature = "std")]
+    fn sort_of(
+        &self,
+        value: &Value,
+        context: &[Value],
+        turbine: &crate::turbine::TurbineEngine,
+    ) -> Sort {
+        use crate::eval::Neutral;
+        match crate::eval::renormalise(self.ast, value.clone(), turbine) {
+            Value::Universe(level) => level.checked_add(1).map_or(Sort::Unknown, Sort::Type),
+            Value::NatType | Value::Bool | Value::UnitType => Sort::Type(0),
+            Value::IdType(carrier, _, _) => match self.sort_of(&carrier, context, turbine) {
+                Sort::Type(level) => Sort::Type(level),
+                Sort::Term | Sort::Unknown => Sort::Unknown,
+            },
+            Value::Pi(_, _, domain, codomain) | Value::Sigma(_, domain, codomain) => {
+                let Sort::Type(domain_level) = self.sort_of(&domain, context, turbine) else {
+                    return Sort::Unknown;
+                };
+                let var = Value::Neutral(Neutral::Var(Level(context.len())));
+                let mut extended = context.to_vec();
+                extended.push(*domain);
+                let codomain = codomain.instantiate(self.ast, var, Some(turbine));
+                match self.sort_of(&codomain, &extended, turbine) {
+                    Sort::Type(codomain_level) => Sort::Type(domain_level.max(codomain_level)),
+                    Sort::Term | Sort::Unknown => Sort::Unknown,
+                }
+            }
+            Value::Unit
+            | Value::Zero
+            | Value::Succ(_)
+            | Value::True
+            | Value::False
+            | Value::Lam(..)
+            | Value::Pair(..)
+            | Value::Refl(_) => Sort::Term,
+            // A conditional is whatever both of its branches are; between types
+            // it is a type of the larger branch.
+            Value::Neutral(Neutral::If(_, conseq, alt)) => {
+                match (
+                    self.sort_of(&conseq, context, turbine),
+                    self.sort_of(&alt, context, turbine),
+                ) {
+                    (Sort::Type(conseq_level), Sort::Type(alt_level)) => {
+                        Sort::Type(conseq_level.max(alt_level))
+                    }
+                    (Sort::Term, Sort::Term) => Sort::Term,
+                    _ => Sort::Unknown,
+                }
+            }
+            Value::Neutral(neutral) => match self.neutral_type(&neutral, context, turbine) {
+                Some(ty) => self.sort_of_inhabitant(ty, turbine),
+                None => Sort::Unknown,
+            },
+            // Still a metavariable: its solution cannot be read back here. One of
+            // this elaboration's own is classified by the type it was declared
+            // at. A universe declared there is closed, so it bounds the level
+            // under any instantiation.
+            Value::Meta(meta, _) => match self.metas.iter().find(|record| record.meta == meta) {
+                Some(record) => self.sort_of_inhabitant(record.expected.clone(), turbine),
+                None => Sort::Unknown,
+            },
+        }
+    }
+
+    /// Type of a stuck term, read off the types of the context's variables.
+    /// `None` where the value does not record it: a conditional whose branches
+    /// are not themselves stuck terms, and a metavariable under a spine.
+    #[cfg(feature = "std")]
+    fn neutral_type(
+        &self,
+        neutral: &crate::eval::Neutral,
+        context: &[Value],
+        turbine: &crate::turbine::TurbineEngine,
+    ) -> Option<Value> {
+        use crate::eval::Neutral;
+        let explicit = crate::ast::Plicity::Explicit;
+        let stuck_type = |head: &Neutral| {
+            let ty = self.neutral_type(head, context, turbine)?;
+            Some(crate::eval::renormalise(self.ast, ty, turbine))
+        };
+        match neutral {
+            Neutral::Var(level) => context.get(level.0).cloned(),
+            Neutral::App(_, function, argument) => match stuck_type(function)? {
+                Value::Pi(_, _, _, codomain) => {
+                    Some(codomain.instantiate(self.ast, (**argument).clone(), Some(turbine)))
+                }
+                _ => None,
+            },
+            Neutral::Fst(pair) => match stuck_type(pair)? {
+                Value::Sigma(_, domain, _) => Some(*domain),
+                _ => None,
+            },
+            Neutral::Snd(pair) => match stuck_type(pair)? {
+                Value::Sigma(_, _, codomain) => {
+                    let first = Value::Neutral(Neutral::Fst(pair.clone()));
+                    Some(codomain.instantiate(self.ast, first, Some(turbine)))
+                }
+                _ => None,
+            },
+            Neutral::Ind(motive, _, _, target) => Some(crate::eval::apply(
+                self.ast,
+                explicit,
+                (**motive).clone(),
+                Value::Neutral((**target).clone()),
+                Some(turbine),
+            )),
+            Neutral::J(motive, _, target) => match stuck_type(target)? {
+                Value::IdType(_, _, rhs) => {
+                    let at_endpoint = crate::eval::apply(
+                        self.ast,
+                        explicit,
+                        (**motive).clone(),
+                        *rhs,
+                        Some(turbine),
+                    );
+                    Some(crate::eval::apply(
+                        self.ast,
+                        explicit,
+                        at_endpoint,
+                        Value::Neutral((**target).clone()),
+                        Some(turbine),
+                    ))
+                }
+                _ => None,
+            },
+            // Both branches of a conditional have its type.
+            Neutral::If(_, conseq, alt) => {
+                [conseq, alt]
+                    .into_iter()
+                    .find_map(|branch| match &**branch {
+                        Value::Neutral(branch) => self.neutral_type(branch, context, turbine),
+                        _ => None,
+                    })
+            }
+            Neutral::Meta(..) => None,
+        }
     }
 
     /// Unifies under one transaction so concurrent occurs checks cannot commit a cycle.
@@ -704,7 +963,12 @@ impl<'a> Checker<'a> {
             let Some(meta) = turbine.bind_hole(expr, env.len()) else {
                 return Err(Error::SharedExpression(expr));
             };
-            self.metas.push((expr, meta));
+            self.metas.push(MetaRecord {
+                expr,
+                meta,
+                context: types.to_vec(),
+                expected: expected.clone(),
+            });
             let snap = crate::turbine::AtomicElabSnapshot::from_value(&expected, Quantity::Zero);
             let _ = turbine.publish(expr, snap);
             return Ok(Elaboration {
@@ -994,15 +1258,21 @@ impl<'a> Checker<'a> {
                 #[cfg(feature = "std")]
                 let mut implicits_to_insert = Vec::new();
                 #[cfg(feature = "std")]
-                while let Value::Pi(plic, _decl_q, _dom, _cod) = f_elab.ty.clone() {
+                while let Value::Pi(plic, _decl_q, dom, cod) = f_elab.ty.clone() {
                     if plic == crate::ast::Plicity::Implicit
                         && plicity == crate::ast::Plicity::Explicit
                     {
                         if let Some(turbine) = self.turbine {
                             let meta_val_id = turbine.new_meta_in_context(env.len());
                             let meta_val = Value::Meta(meta_val_id, env.to_vec());
-                            f_elab.ty = _cod.instantiate(self.ast, meta_val, self.turbine);
+                            f_elab.ty = cod.instantiate(self.ast, meta_val, self.turbine);
                             implicits_to_insert.push(meta_val_id);
+                            self.metas.push(MetaRecord {
+                                expr,
+                                meta: meta_val_id,
+                                context: types.to_vec(),
+                                expected: *dom,
+                            });
                             continue;
                         }
                         return Err(Error::TypeMismatch {
@@ -1026,16 +1296,13 @@ impl<'a> Checker<'a> {
                     });
                 }
 
+                // `eval` re-applies inserted arguments at every evaluation of this
+                // node through the engine, so the node is recorded even when none
+                // were inserted: an elaboration that inserts must not share it.
                 #[cfg(feature = "std")]
-                if !implicits_to_insert.is_empty() {
-                    if let Some(turbine) = self.turbine {
-                        self.metas
-                            .extend(implicits_to_insert.iter().map(|&meta| (expr, meta)));
-                        // `eval` re-applies these at every evaluation of this node,
-                        // so a second elaboration must not replace them.
-                        if !turbine.bind_inserted_implicits(expr, implicits_to_insert) {
-                            return Err(Error::SharedExpression(expr));
-                        }
+                if let Some(turbine) = self.turbine {
+                    if !turbine.bind_application(expr, implicits_to_insert) {
+                        return Err(Error::SharedExpression(expr));
                     }
                 }
 

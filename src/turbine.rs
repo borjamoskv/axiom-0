@@ -391,7 +391,8 @@ pub struct TurbineEngine {
     /// hole at most once per engine, so every evaluation sees the same one.
     #[cfg(feature = "std")]
     pub expr_to_meta: RwLock<HashMap<ExprId, MetaId>>,
-    /// The implicit arguments inserted at each application, bound at most once.
+    /// The implicit arguments inserted at each application, recorded once. An
+    /// empty entry marks an application elaborated without any.
     #[cfg(feature = "std")]
     pub inserted_implicits: RwLock<HashMap<ExprId, Vec<MetaId>>>,
 }
@@ -558,17 +559,31 @@ impl TurbineEngine {
         }
     }
 
-    /// Records the implicit arguments inserted at an application.
+    /// Records how an application node is read through this engine: with the
+    /// implicit arguments inserted before its explicit one, or with none.
     ///
-    /// Returns `false`, recording nothing, if that application already has some.
+    /// `eval` re-applies the recorded arguments at every evaluation of the node,
+    /// whichever elaboration asks for it. Elaborations that insert nothing may
+    /// share a node. One that inserts must own it, so this returns `false` when
+    /// the node is already recorded, with or without arguments, and also when
+    /// nothing is to be inserted but another elaboration's arguments are there.
     #[cfg(feature = "std")]
-    pub(crate) fn bind_inserted_implicits(&self, application: ExprId, metas: Vec<MetaId>) -> bool {
+    pub(crate) fn bind_application(&self, application: ExprId, metas: Vec<MetaId>) -> bool {
+        if metas.is_empty() {
+            let inserted = self
+                .inserted_implicits
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(recorded) = inserted.get(&application) {
+                return recorded.is_empty();
+            }
+        }
         let mut inserted = self
             .inserted_implicits
             .write()
             .unwrap_or_else(|e| e.into_inner());
         match inserted.entry(application) {
-            Entry::Occupied(_) => false,
+            Entry::Occupied(recorded) => metas.is_empty() && recorded.get().is_empty(),
             Entry::Vacant(slot) => {
                 slot.insert(metas);
                 true
@@ -585,35 +600,38 @@ impl TurbineEngine {
     /// instantiating it would need a substitution this kernel does not perform.
     #[cfg(feature = "std")]
     pub fn force(&self, ast: &Ast, val: Value) -> Value {
-        let Value::Meta(id, spine) = val else {
-            return val;
-        };
-        // Copy the solution out: applying it below re-enters the evaluator.
-        let solved = self
-            .meta_ctx
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(id.0)
-            .and_then(|entry| Some((entry.ctx_len, entry.solution.clone()?)));
-        let Some((ctx_len, solution)) = solved else {
-            return Value::Meta(id, spine);
-        };
-        let readable = solution.free_levels.iter().all(|&level| {
-            spine.get(level).is_some_and(|entry| {
-                matches!(
-                    self.force(ast, entry.clone()),
-                    Value::Neutral(Neutral::Var(Level(bound))) if bound == level
-                )
-            })
-        });
-        if !readable {
-            return Value::Meta(id, spine);
+        let mut val = val;
+        loop {
+            let Value::Meta(id, spine) = val else {
+                return val;
+            };
+            // Copy the solution out: applying it below re-enters the evaluator.
+            let solved = self
+                .meta_ctx
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(id.0)
+                .and_then(|entry| Some((entry.ctx_len, entry.solution.clone()?)));
+            let Some((ctx_len, solution)) = solved else {
+                return Value::Meta(id, spine);
+            };
+            let readable = solution.free_levels.iter().all(|&level| {
+                spine.get(level).is_some_and(|entry| {
+                    matches!(
+                        self.force(ast, entry.clone()),
+                        Value::Neutral(Neutral::Var(Level(bound))) if bound == level
+                    )
+                })
+            });
+            if !readable {
+                return Value::Meta(id, spine);
+            }
+            let mut forced = solution.value;
+            for argument in spine.into_iter().skip(ctx_len) {
+                forced = crate::eval::apply(ast, Plicity::Explicit, forced, argument, Some(self));
+            }
+            val = forced;
         }
-        let mut forced = solution.value;
-        for argument in spine.into_iter().skip(ctx_len) {
-            forced = crate::eval::apply(ast, Plicity::Explicit, forced, argument, Some(self));
-        }
-        self.force(ast, forced)
     }
 
     /// Number of atomic slots in the turbine.
