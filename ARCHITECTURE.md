@@ -57,6 +57,16 @@ Sources are [Cargo.toml](Cargo.toml), [lib.rs](src/lib.rs), [elaborator.rs](src/
 
 Hosted metavariable state uses `RwLock` and a unification `Mutex`. Parallel batch workers use scoped standard-library threads. These facilities have a separate synchronization path from the snapshot slots.
 
+Metavariables are locked to the scope that created them. Each one records the length of its local context, and every occurrence carries the environment it is evaluated under as its spine. Unification assigns a metavariable only at the spine of its creation context, where each context level is bound to itself, and only to a value whose free variables lie in that context and that does not lead back to the metavariable. `TurbineEngine::force` reads a solution back only where the occurrence binds every level the solution mentions to that same level. A closed solution is therefore readable anywhere, and any other occurrence stays stuck. The kernel has no substitution on values, so a solution that mentions bound variables is not instantiated under a different environment. Programs that need that are rejected.
+
+The occurs check evaluates closure bodies, because a hole inside one becomes a metavariable only when the body runs, and it searches the solution of a metavariable even where that solution cannot be read back. Without the second step two holes can be solved in terms of each other. `TurbineEngine::solve_meta` assigns without an AST, cannot evaluate a body, and therefore refuses any value that contains a function, Pi or Sigma.
+
+A hole is accepted only in checking position, where its type is the expected one, and is bound to one metavariable per engine. The implicit arguments inserted at an application are bound the same way, and `eval` re-applies them at every evaluation of that node through the engine. Every application elaborated with a turbine is therefore recorded, with its inserted arguments or with none. Elaborations that insert nothing may share a node, but one that inserts must own it. Elaborating a hole, or an application whose record does not match, a second time through the same engine returns `SharedExpression`. `synthesize_with_turbine` and `check_with_turbine` return `UnsolvedMeta` when a hole or an inserted implicit argument is still undetermined after the root is accepted. Eliminating a metavariable produces a stuck term with a `Neutral::Meta` head, and unification compares stuck terms through the solver. Raw `Expr::Meta` nodes record no type and are rejected by the checker. Variable usage inside a metavariable solution is not counted against QTT quantities.
+
+Unification is untyped and relies on both sides having the same type. Cumulativity is the one subsumption in this kernel: a type of a small universe is accepted where a larger one is expected, so a metavariable declared in `Universe(l)` can be compared at a larger universe and solved there. Each elaboration records the context and expected type of the metavariables it introduces, and before accepting the root it requires the solution of every one declared in `Universe(l)` to be a type of level at most `l`. A solution whose level cannot be determined is rejected. The declared type is brought back to head normal form first, because a type stuck on a metavariable is not re-evaluated when that metavariable is solved later. A declared type that is still stuck on a metavariable could be a universe of any level, so its solution must be a type of level 0 or a term that is no type. A declared type that is a canonical non-universe type, or is stuck on a variable, needs no check.
+
+Application and hole records are append-only. An elaboration that fails leaves the records it made, so a later elaboration of the same nodes through the same engine can be refused where a fresh engine would accept it.
+
 ## Snapshot protocol and progress
 
 ```mermaid
@@ -128,7 +138,7 @@ QTT checks run on CPU0 before the SMP test. This firmware does not demonstrate p
 | --- | --- |
 | Quantities, plicity, dependent eliminators, equivalence | [elaborator/tests.rs](src/elaborator/tests.rs), [eliminator_tests.rs](src/elaborator/eliminator_tests.rs), QTT and eliminator guest checks |
 | Erasure or C99 representation | [erasure/tests.rs](src/erasure/tests.rs), guest argument/proof erasure and natural-recursion checks |
-| Metavariable solving | Hosted cyclic-occurs and concurrent-solution regressions in [erasure/tests.rs](src/erasure/tests.rs), hosted integration suites selected by Cargo |
+| Metavariable solving | Hosted scope, unsolved-hole and stuck-eliminator regressions in [meta_tests.rs](src/elaborator/meta_tests.rs), cyclic-occurs and concurrent-solution regressions in [erasure/tests.rs](src/erasure/tests.rs), hosted integration suites selected by Cargo |
 | Snapshot protocol or atomic ordering | Unit tests in [seqlock.rs](src/seqlock.rs), guest sequential snapshots, telemetry and SMP checks |
 | Boot, linker, allocator, semihosting or runner | Firmware build, single-vCPU execution, SMP execution and deliberate panic control |
 | Feature gates | Root checks with defaults and without defaults, bare-metal library build and firmware build |
