@@ -6,28 +6,28 @@ use micro_axiom_0::parser::Parser;
 
 fn main() {
     println!("============================================================");
-    println!("[ABZU_KERNEL] Inicializando Turbina AXIOM-0 (Exergía: 21.000)");
+    println!("[ABZU_KERNEL] Initializing the AXIOM-0 turbine (exergy: 21,000)");
     println!("============================================================\n");
 
     let scripts = vec![
         (
-            "1. Función Lógica",
+            "1. Boolean negation",
             "let not : fn (b : Bool) -> Bool = fn b -> if b then False else True",
         ),
         (
-            "2. Definición Topológica (Tipo Sigma Dependiente)",
+            "2. Define a dependent Sigma type",
             "let DepType : type = sigma (b : Bool) * if b then UnitType else Bool",
         ),
         (
-            "3. Colapso en Rama True (Exige Unit)",
+            "3. Reduce the True branch (requires Unit)",
             "let pair_t : DepType = (True, ())",
         ),
         (
-            "4. Colapso en Rama False (Exige Bool)",
+            "4. Reduce the False branch (requires Bool)",
             "let pair_f : DepType = (False, not False)",
         ),
-        ("5. Evaluación NbE (Proyección Fst)", "pair_f.1"),
-        ("6. Evaluación NbE (Proyección Snd)", "pair_f.2"),
+        ("5. NbE evaluation (first projection)", "pair_f.1"),
+        ("6. NbE evaluation (second projection)", "pair_f.2"),
     ];
 
     let mut ast = Ast::new();
@@ -59,7 +59,7 @@ fn main() {
 
                 let term_val = eval(&ast, term, &env, None);
 
-                println!("  * [STATE] LIGADO '{}'", name);
+                println!("  * [STATE] Bound '{}'", name);
                 println!("  * [TYPE]  {:?}", ty_val);
                 println!("  * [VALUE] {:?}\n", term_val);
 
@@ -77,6 +77,6 @@ fn main() {
     }
 
     println!("============================================================");
-    println!("[MUSHUSHU-0] Atestación de prueba dependiente completada con éxito.");
+    println!("[MUSHUSHU-0] Dependent proof check completed successfully.");
     println!("============================================================");
 }

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 // ---------------------------------------------------------------------
-// 1. INSTRUMENTACIÓN DE MEMORIA EN SILICIO (GlobalAlloc Tracking)
+// 1. Heap allocation instrumentation (GlobalAlloc tracking)
 // ---------------------------------------------------------------------
 struct TrackingAlloc;
 static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
@@ -41,7 +41,7 @@ fn deallocated_bytes() -> usize {
 }
 
 // ---------------------------------------------------------------------
-// 2. GENERADOR PSEUDO-ALEATORIO DETERMINISTA (XorShift64)
+// 2. Deterministic pseudorandom number generator (XorShift64)
 // ---------------------------------------------------------------------
 struct Prng {
     state: u64,
@@ -80,7 +80,7 @@ impl Prng {
 
 fn main() {
     println!("===============================================================================");
-    println!("=== AXIOM-0: CERTIFICACIÓN POPPERIANA DEFINITIVA (10.000 ITERACIONES) ===");
+    println!("=== AXIOM-0: 10,000-ITERATION FALSIFICATION SUITE ===");
     println!("===============================================================================");
 
     let mem_start = allocated_bytes();
@@ -101,12 +101,12 @@ fn main() {
 
         if iter % 5 == 0 {
             // -----------------------------------------------------------------
-            // BATERÍA DE MUTACIONES NEGATIVAS: Falsación estricta de oráculos QTT
+            // Negative mutations: check that QTT rejects each invalid term
             // -----------------------------------------------------------------
             let subcase = (iter / 5) % 4;
             match subcase {
                 0 => {
-                    // Declarado Zero (0), pero usado 1 vez en el cuerpo
+                    // Declared Zero (0), used once in the body
                     let var = ast.push(Expr::Var(Level(0))).unwrap();
                     let lam = ast
                         .push(Expr::Lambda {
@@ -135,13 +135,13 @@ fn main() {
                             qtt_mismatch_caught += 1;
                         }
                         other => panic!(
-                            "Iter {iter}: Se esperaba UsageMismatch(0, 1) pero se obtuvo {:?}",
+                            "Iteration {iter}: expected UsageMismatch(0, 1), got {:?}",
                             other
                         ),
                     }
                 }
                 1 => {
-                    // Declarado One (1), pero usado 0 veces en el cuerpo
+                    // Declared One (1), unused in the body
                     let unit = ast.push(Expr::Unit).unwrap();
                     let lam = ast
                         .push(Expr::Lambda {
@@ -170,13 +170,13 @@ fn main() {
                             qtt_mismatch_caught += 1;
                         }
                         other => panic!(
-                            "Iter {iter}: Se esperaba UsageMismatch(1, 0) pero se obtuvo {:?}",
+                            "Iteration {iter}: expected UsageMismatch(1, 0), got {:?}",
                             other
                         ),
                     }
                 }
                 2 => {
-                    // Declarado One (1), pero usado 2 veces mediante aplicación
+                    // Declared One (1), used twice in an application
                     let u1 = ast.push(Expr::UnitType).unwrap();
                     let u2 = ast.push(Expr::UnitType).unwrap();
                     let u_u = ast
@@ -197,7 +197,7 @@ fn main() {
                         })
                         .unwrap();
 
-                    // Constante que toma dos argumentos y retorna ()
+                    // Constant function taking two arguments and returning ()
                     let ret_unit = ast.push(Expr::Unit).unwrap();
                     let lam_inner = ast
                         .push(Expr::Lambda {
@@ -220,7 +220,7 @@ fn main() {
                         })
                         .unwrap();
 
-                    // Aplicamos ann_f a x (Level 0), luego a x (Level 0) de nuevo
+                    // Apply ann_f to x (level 0), then apply the result to x again
                     let var_x1 = ast.push(Expr::Var(Level(0))).unwrap();
                     let app1 = ast
                         .push(Expr::App {
@@ -265,13 +265,13 @@ fn main() {
                             qtt_mismatch_caught += 1;
                         }
                         other => panic!(
-                            "Iter {iter}: Se esperaba UsageMismatch(1, Omega) pero se obtuvo {:?}",
+                            "Iteration {iter}: expected UsageMismatch(1, Omega), got {:?}",
                             other
                         ),
                     }
                 }
                 _ => {
-                    // Infracción de anotación de cantidad: Lambda(Zero) vs Pi(One)
+                    // Quantity annotation mismatch: Lambda(Zero) versus Pi(One)
                     let unit = ast.push(Expr::Unit).unwrap();
                     let lam = ast
                         .push(Expr::Lambda {
@@ -300,7 +300,7 @@ fn main() {
                             qtt_mismatch_caught += 1;
                         }
                         other => panic!(
-                            "Iter {iter}: Se esperaba QuantityMismatch pero se obtuvo {:?}",
+                            "Iteration {iter}: expected QuantityMismatch, got {:?}",
                             other
                         ),
                     }
@@ -309,9 +309,9 @@ fn main() {
             total_nodes += ast.expression_count();
         } else if iter % 7 == 0 {
             // -----------------------------------------------------------------
-            // CASO MULTI-LINEAL DE ORDEN SUPERIOR:
+            // Higher-order case with two linear variables:
             // f :^1 (Unit -> Unit) -> x :^1 Unit -> f x
-            // Ambos f y x son consumidos linealmente exactamente una vez
+            // Consume both f and x exactly once
             // -----------------------------------------------------------------
             let u1 = ast.push(Expr::UnitType).unwrap();
             let u2 = ast.push(Expr::UnitType).unwrap();
@@ -347,7 +347,7 @@ fn main() {
             let elab_pi = synthesize(&ast, outer_pi, &[]).expect("synth multi-linear Pi failed");
             assert!(matches!(elab_pi.ty, Value::Universe(_)));
 
-            // f está en Level 0, x está en Level 1
+            // f is at level 0 and x is at level 1
             let var_f = ast.push(Expr::Var(Level(0))).unwrap();
             let var_x = ast.push(Expr::Var(Level(1))).unwrap();
             let body_app = ast
@@ -378,7 +378,7 @@ fn main() {
                 .expect("check multi-linear lambda failed");
             assert!(elab.usages.is_empty());
 
-            // Reducción computacional real: aplicar a identidad (fn :^1 y -> y) y ()
+            // Reduce by applying to the identity (fn :^1 y -> y) and ()
             let u_id1 = ast.push(Expr::UnitType).unwrap();
             let u_id2 = ast.push(Expr::UnitType).unwrap();
             let fn_ty_id = ast
@@ -427,9 +427,9 @@ fn main() {
             total_nodes += ast.expression_count();
         } else {
             // -----------------------------------------------------------------
-            // FUZZING GENERATIVO POSITIVO: Profundidades d in [1, 10]
-            // Construcción y verificación de tipos Pi anidados arbitrarios y
-            // torres de lambdas que satisfacen exactamente el semiring QTT
+            // Generate positive fuzz cases with depth d in [1, 10]
+            // Build and check arbitrary nested Pi types and lambda terms
+            // whose variable usage satisfies the QTT semiring constraints
             // -----------------------------------------------------------------
             let depth = prng.next_range(1, 10);
             depth_histogram[depth] += 1;
@@ -461,7 +461,7 @@ fn main() {
                 quantities.push(q);
             }
 
-            // Construcción del tipo Pi anidado:
+            // Build the nested Pi type:
             // Pi(x_0 : q_0 Unit) -> Pi(x_1 : q_1 Unit) -> ... -> Unit
             let mut current_pi = ast.push(Expr::UnitType).unwrap();
             for &q in quantities.iter().rev() {
@@ -479,7 +479,7 @@ fn main() {
             let elab_pi = synthesize(&ast, current_pi, &[]).expect("synth deep Pi failed");
             assert!(matches!(elab_pi.ty, Value::Universe(_)));
 
-            // Construcción del cuerpo según el target
+            // Build the body for the selected target
             let inner_body = match target_mode {
                 0 => {
                     qtt_one_verified += 1;
@@ -495,7 +495,7 @@ fn main() {
                 }
             };
 
-            // Construcción de la torre de lambdas de adentro hacia afuera:
+            // Build the nested lambdas from the inside out:
             // Lam(q_{depth-1}, ... Lam(q_0, inner_body))
             let mut current_lam = inner_body;
             for &q in quantities.iter().rev() {
@@ -522,66 +522,63 @@ fn main() {
     let mem_dealloc = deallocated_bytes();
     let net_heap_residue = mem_end.saturating_sub(mem_dealloc);
 
-    println!("\n[1] FUZZING GENERATIVO Y PROFUNDIDAD (d ∈ [1, 10]):");
-    println!("  ├── Iteraciones totales procesadas: 10.000");
-    println!("  ├── Nodos AST alocados: {} nodos", total_nodes);
-    println!("  └── Histograma de profundidades:");
+    println!("\n[1] GENERATIVE FUZZING BY DEPTH (d ∈ [1, 10]):");
+    println!("  ├── Total iterations processed: 10,000");
+    println!("  ├── AST nodes allocated: {}", total_nodes);
+    println!("  └── Depth histogram:");
     for (d, &count) in depth_histogram.iter().enumerate().skip(1).take(10) {
         let bar = if count > 0 {
             "#".repeat((count / 100).max(1))
         } else {
             "".to_string()
         };
-        println!("      d={:2}: {:4} casos | {}", d, count, bar);
+        println!("      d={:2}: {:4} cases | {}", d, count, bar);
     }
 
-    println!("\n[2] VERIFICACIÓN CUANTITATIVA QTT COMPOSICIONAL (Semiring {{0, 1, ω}}):");
+    println!("\n[2] COMPOSITIONAL QTT CHECKS (semiring {{0, 1, ω}}):");
     println!(
-        "  ├── Torres lineales unitarias (ρ=1) certificadas: {}",
+        "  ├── Linear lambda towers (ρ=1) verified: {}",
         qtt_one_verified
     );
     println!(
-        "  ├── Torres lineales de orden superior (f :^1 -> x :^1 -> f x) certificadas: {}",
+        "  ├── Higher-order linear towers (f :^1 -> x :^1 -> f x) verified: {}",
         qtt_multilinear_verified
     );
     println!(
-        "  ├── Torres de borrado estricto (ρ=0) certificadas: {}",
+        "  ├── Erased lambda towers (ρ=0) verified: {}",
         qtt_zero_verified
     );
     println!(
-        "  ├── Torres irrestrictas (ρ=ω) certificadas: {}",
+        "  ├── Unrestricted lambda towers (ρ=ω) verified: {}",
         qtt_omega_verified
     );
     println!(
-        "  └── Infracciones QTT detectadas y repelidas por oráculos: {}",
+        "  └── QTT violations detected and rejected: {}",
         qtt_mismatch_caught
     );
-    println!("  └── Tasa de Panics / Colapsos: 0.000% (CERO colapsos)");
+    println!("  └── Panic rate: 0.000% (zero failures)");
 
-    println!("\n[3] INSTRUMENTACIÓN DE MEMORIA EN SILICIO (GlobalAlloc Tracking):");
+    println!("\n[3] HEAP ALLOCATION INSTRUMENTATION (GlobalAlloc tracking):");
     println!(
-        "  ├── Bytes alocados totales: {} bytes ({:.2} MB)",
+        "  ├── Total allocated: {} bytes ({:.2} MB)",
         mem_end - mem_start,
         (mem_end - mem_start) as f64 / 1_048_576.0
     );
-    println!("  ├── Bytes liberados totales: {} bytes", mem_dealloc);
+    println!("  ├── Total deallocated: {} bytes", mem_dealloc);
     println!(
-        "  └── Residuo de memoria viva (allocated - deallocated): {} bytes",
+        "  └── Live memory (allocated - deallocated): {} bytes",
         net_heap_residue
     );
-    assert!(
-        net_heap_residue < 100_000,
-        "Fuga de memoria detectada en el heap!"
-    );
+    assert!(net_heap_residue < 100_000, "Heap memory leak detected!");
 
-    println!("\n[4] RENDIMIENTO Y EXERGÍA DE SILICIO:");
-    println!("  ├── Tiempo total de ejecución: {:.2?}", elapsed);
+    println!("\n[4] EXECUTION TIME AND LATENCY:");
+    println!("  ├── Total execution time: {:.2?}", elapsed);
     println!(
-        "  └── Latencia media por término dependiente: {:.2} µs",
+        "  └── Mean latency per dependent term: {:.2} µs",
         elapsed.as_micros() as f64 / 10_000.0
     );
 
     println!("\n===============================================================================");
-    println!(" RESULTADO: CERTIFICACIÓN POPPERIANA DEFINITIVA 100% CUMPLIDA (ALTA EXERGÍA)");
+    println!(" Result: all falsification checks passed");
     println!("===============================================================================");
 }

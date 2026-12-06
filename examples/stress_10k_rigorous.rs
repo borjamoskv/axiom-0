@@ -11,16 +11,16 @@ use std::thread;
 use std::time::Instant;
 
 fn main() {
-    println!("=== AXIOM-0: STRESS TEST POPPERIANO RIGUROSO (10.000 ITERACIONES) ===");
-    println!("INVARIANTE DE SEGURIDAD: 100% SAFE RUST (forbid(unsafe_code) estricto)");
+    println!("=== AXIOM-0: 10,000-ITERATION FALSIFICATION STRESS TEST ===");
+    println!("Safety invariant: safe Rust only (forbid(unsafe_code))");
 
     // -------------------------------------------------------------
-    // FASE 1: Seqlock Ring-0 con Contención Forzada Real
+    // Phase 1: Ring-0 seqlock under forced contention
     // -------------------------------------------------------------
-    println!("\n[1/3] Forzando contención atómica real en Seqlock (8 Writers + 8 Readers)...");
+    println!("\n[1/3] Forcing atomic contention on the seqlock (8 writers and 8 readers)...");
     const WRITERS: usize = 8;
     const READERS: usize = 8;
-    const COMMITS_PER_WRITER: usize = 1_250; // Total 10.000 commits
+    const COMMITS_PER_WRITER: usize = 1_250; // 10,000 commits in total
     const TOTAL_COMMITS: usize = WRITERS * COMMITS_PER_WRITER;
 
     let cell = Arc::new(SeqlockCell::<u64, 4>::new([0, 0, 0, 0]));
@@ -104,33 +104,27 @@ fn main() {
     let elapsed_seqlock = t0.elapsed();
 
     println!(
-        "  ├── Commits completados: {}/{}",
+        "  ├── Commits completed: {}/{}",
         total_committed, TOTAL_COMMITS
     );
-    println!(
-        "  ├── Contenciones reales registradas: {}",
-        total_contentions
-    );
-    println!("  ├── Lecturas atómicas totales: {}", total_reads);
-    println!(
-        "  ├── Lecturas rotas (Torn Reads): {} [FALSIFICACIÓN POPPERIANA]",
-        total_torn
-    );
-    assert_eq!(total_torn, 0, "Colapso de consistencia seqlock!");
+    println!("  ├── Contention events recorded: {}", total_contentions);
+    println!("  ├── Total atomic reads: {}", total_reads);
+    println!("  ├── Torn reads: {} (consistency check)", total_torn);
+    assert_eq!(total_torn, 0, "Seqlock consistency check failed!");
     assert!(
         total_contentions > 0,
-        "No hubo contención real, test inválido!"
+        "Test invalid: no contention observed!"
     );
     println!(
-        "  └── Rendimiento Seqlock: {:.2?} ({:.1} ns/commit)",
+        "  └── Seqlock timing: {:.2?} ({:.1} ns/commit)",
         elapsed_seqlock,
         elapsed_seqlock.as_nanos() as f64 / TOTAL_COMMITS as f64
     );
 
     // -------------------------------------------------------------
-    // FASE 2: Elaboración Real y Reducción NbE No Tautológica
+    // Phase 2: elaboration and NbE reduction
     // -------------------------------------------------------------
-    println!("\n[2/3] Ejecutando 10.000 elaboraciones NbE con variables y tipos dependientes...");
+    println!("\n[2/3] Running 10,000 elaborations with variables and dependent types...");
     let t_nbe = Instant::now();
     let mut synth_success = 0;
     let mut check_success = 0;
@@ -183,7 +177,7 @@ fn main() {
                 total_nodes_allocated += ast.expression_count();
             }
             1 => {
-                // Tipos Pi: Unit -> Unit
+                // Pi types: Unit -> Unit
                 let unit_dom = ast.push(Expr::UnitType).unwrap();
                 let unit_cod = ast.push(Expr::UnitType).unwrap();
                 let pi_ty = ast
@@ -201,7 +195,7 @@ fn main() {
                 total_nodes_allocated += ast.expression_count();
             }
             2 => {
-                // Anotación: (() : Unit)
+                // Annotation: (() : Unit)
                 let unit_val = ast.push(Expr::Unit).unwrap();
                 let unit_ty = ast.push(Expr::UnitType).unwrap();
                 let ann = ast
@@ -217,7 +211,7 @@ fn main() {
                 total_nodes_allocated += ast.expression_count();
             }
             _ => {
-                // Función compuesta de 2 niveles: fn :^w x -> fn :^1 y -> y
+                // Nested function: fn :^w x -> fn :^1 y -> y
                 let var_y = ast.push(Expr::Var(Level(1))).unwrap();
                 let lam_inner = ast
                     .push(Expr::Lambda {
@@ -262,27 +256,27 @@ fn main() {
     }
     let elapsed_nbe = t_nbe.elapsed();
     println!(
-        "  ├── Síntesis de tipos dependientes (synth): {} verificados",
+        "  ├── Dependent type synthesis (synth): {} verified",
         synth_success
     );
     println!(
-        "  ├── Comprobaciones guiadas (check): {} verificadas",
+        "  ├── Checks against an expected type (check): {} verified",
         check_success
     );
     println!(
-        "  ├── Nodos AST alocados en Arena: {} nodos",
+        "  ├── AST nodes allocated in the arena: {}",
         total_nodes_allocated
     );
     println!(
-        "  └── Rendimiento Elaborador + NbE: {:.2?} ({:.1} ns/operación)",
+        "  └── Elaborator and NbE timing: {:.2?} ({:.1} ns/operation)",
         elapsed_nbe,
         elapsed_nbe.as_nanos() as f64 / 10_000.0
     );
 
     // -------------------------------------------------------------
-    // FASE 3: Parser con Diversidad Sintáctica
+    // Phase 3: parsing different syntactic forms
     // -------------------------------------------------------------
-    println!("\n[3/3] Ejecutando 10.000 parses con diversidad sintáctica...");
+    println!("\n[3/3] Parsing 10,000 expressions across several syntactic forms...");
     let sources = [
         "()",
         "type",
@@ -303,27 +297,27 @@ fn main() {
     }
     let elapsed_parse = t_parse.elapsed();
     println!(
-        "  ├── Variantes sintácticas evaluadas: {} casos rotativos",
+        "  ├── Syntactic variants evaluated: {} rotating cases",
         sources.len()
     );
     println!(
-        "  └── Rendimiento Parser: {:.2?} ({:.1} ns/parse)",
+        "  └── Parser timing: {:.2?} ({:.1} ns/parse)",
         elapsed_parse,
         elapsed_parse.as_nanos() as f64 / 10_000.0
     );
 
     println!("\n=======================================================");
     println!(
-        " TIEMPO TOTAL REAL: {:.2?}",
+        " Total elapsed time: {:.2?}",
         elapsed_seqlock + elapsed_nbe + elapsed_parse
     );
-    println!(" SEGURIDAD: 100% VERIFICADO EN SAFE RUST (SIN UNSAFE)");
-    println!(" ELABORADOR: 100% ACTIVO (ELIMINADO STUB, VARIABLE SCOPING ACTIVO)");
+    println!(" Safety: verified with safe Rust throughout");
+    println!(" Elaborator: full implementation with variable scoping");
     println!(
-        " CONTENCIÓN SEQLOCK: {} COLISIONES ATÓMICAS RESUELTAS",
+        " Seqlock contention: {} atomic conflicts resolved",
         total_contentions
     );
-    println!(" TORN READS: 0 DETECTADOS SOBRE LECTURAS MASIVAS",);
-    println!(" ESTADO POPPERIANO: CERTIFICACIÓN RIGUROSA VÁLIDA");
+    println!(" Torn reads detected during the stress run: 0",);
+    println!(" Falsification stress test passed");
     println!("=======================================================");
 }

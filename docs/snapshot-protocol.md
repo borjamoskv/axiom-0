@@ -1,107 +1,104 @@
-# Coherencia del protocolo de instantáneas
+# Snapshot protocol coherence
 
-[`SeqlockCell`](../src/seqlock.rs) devuelve, cuando la lectura tiene éxito, las
-`N` palabras de una única versión publicada. La versión inicial es `0`. Esta
-nota explica el argumento y el alcance del modelo ejecutable; el
-[contrato general](MEMORY_MODEL.md) incluye la API y las demás pruebas.
+On a successful read, [`SeqlockCell`](../src/seqlock.rs) returns the `N` words
+of one published version. The initial version is `0`. This note explains the
+coherence argument and the scope of the executable model. The [general
+contract](MEMORY_MODEL.md) covers the API and the other tests.
 
-La celda contiene atómicos nativos de un único tipo escalar admitido por el
-trait sellado `AtomicValue`. Cada escritura sustituye el array completo. La
-inicialización debe preceder a su publicación segura a otros hilos. Los campos
-privados impiden modificar palabras o versiones saltándose el protocolo.
+The cell uses native atomics of a single scalar type supported by the sealed
+`AtomicValue` trait. Each write replaces the entire array. Initialization must
+precede safe publication to other threads. Private fields prevent callers from
+changing words or versions outside the protocol.
 
-## Secuencia de operaciones
+## Sequence of operations
 
-| Paso | Operación y orden |
+| Step | Operation and ordering |
 |---|---|
-| Lector: inicio | Lee `before` con Acquire; descarta el intento si es impar. |
-| Lector: contenido | Lee cada palabra con Acquire. |
-| Lector: validación | Lee `after` con Acquire; acepta solo si `before == after`. |
-| Escritor: adquisición | Lee un par `v`; comprueba `v + 2` y hace un CAS fuerte `v → v + 1` con AcqRel, fallo Acquire. |
-| Escritor: contenido | Escribe cada palabra con Release. |
-| Escritor: publicación | Guarda `v + 2` con Release. |
+| Reader starts | Load `before` with Acquire. Discard the attempt if it is odd. |
+| Reader copies payload | Load each word with Acquire. |
+| Reader validates | Load `after` with Acquire. Accept only if `before == after`. |
+| Writer acquires | Load an even `v`, check `v + 2` for overflow, then issue a strong CAS `v → v + 1` with AcqRel on success and Acquire on failure. |
+| Writer replaces payload | Store each word with Release. |
+| Writer publishes | Store `v + 2` with Release. |
 
-El CAS exitoso lee la modificación inmediatamente anterior del contador: dos
-escritores no pueden adquirir el mismo par. El siguiente escritor adquiere la
-publicación del anterior, lo que ordena también sus escrituras de contenido.
-La regla utilizada es la de las operaciones de lectura-modificación-escritura
-de [C++20 N4861, `atomics.order` §10](https://timsong-cpp.github.io/cppwp/n4861/atomics.order#10).
+A successful CAS reads the counter's immediately preceding modification. Two
+writers therefore cannot acquire the same even value. The next writer acquires
+the previous publication, which also orders the writers' payload stores.
+[C++20 N4861, `atomics.order` §10](https://timsong-cpp.github.io/cppwp/n4861/atomics.order#10).
 
-La suma se comprueba **antes** del CAS. Al alcanzar `usize::MAX - 1`, se devuelve
-`VersionExhausted` sin adquirir ni alterar el contenido. Ningún valor del
-contador se reutiliza; así, dos lecturas iguales identifican la misma
-publicación, sin ambigüedad por vuelta del contador. Un CAS fallido devuelve
-`Contended` sin escrituras de contenido por parte de esa llamada.
+The writer checks the addition **before** the CAS. At `usize::MAX - 1`, it
+returns `VersionExhausted` without acquiring the cell or changing its payload.
+The counter never reuses a value, so two equal counter reads identify the same
+publication without ambiguity from wraparound. A failed CAS returns `Contended`
+without any payload stores by that call.
 
-## Por qué una lectura aceptada es coherente
+## Why an accepted read is coherent
 
-Este es un argumento sobre el código, no una demostración mecanizada. Rust
-documenta sus atómicos mediante las reglas de C++20, con las adaptaciones allí
-descritas. [Modelo atómico de Rust](https://doc.rust-lang.org/std/sync/atomic/index.html#memory-model-for-atomic-accesses).
+This is an argument about the implementation. It has not been mechanized. Rust
+documents its atomics using the C++20 rules with the adaptations described in
+the [Rust atomic memory model](https://doc.rust-lang.org/std/sync/atomic/index.html#memory-model-for-atomic-accesses).
 
-Llamemos `C_k` a la publicación del par `2k`, `B_k` al CAS que inicia esa
-escritura y `D_k[i]` a su escritura de la palabra `i`. El lector ejecuta `A`
-(contador inicial), `L_i` (palabras) y `Z` (contador final). Supongamos que acepta
-`A = Z = 2k`.
+Let `C_k` publish the even counter `2k`, `B_k` be the CAS that starts that
+write, and `D_k[i]` its store to word `i`. The reader executes `A` (initial
+counter load), `L_i` (word loads), and `Z` (final counter load). Suppose it
+accepts with `A = Z = 2k`.
 
-Una carga Acquire que observa una escritura Release sincroniza con ella.
+A Release store synchronizes with an Acquire load that reads from it.
 [C++20 N4861, `atomics.order` §2](https://timsong-cpp.github.io/cppwp/n4861/atomics.order#2).
-La coherencia escritura-lectura impide leer una modificación anterior a otra
-que ocurre antes de esa lectura según *happens-before*.
+Write-read coherence prevents a load from reading a modification earlier in
+modification order than a store that *happens-before* the load.
 [C++20 N4861, `intro.races` §18](https://timsong-cpp.github.io/cppwp/n4861/intro.races#18).
-Aplicadas al protocolo, estas reglas dan dos límites:
+Together these rules establish two bounds:
 
-1. **No hay palabras anteriores a `k`.** `D_k[i]` precede a `C_k`; `A` adquiere
-   `C_k` y precede a `L_i`. Por tanto, `D_k[i]` ocurre antes de `L_i` según
-   *happens-before*, y esta lee esa escritura o una posterior. Para `k = 0`, el
-   límite procede de la inicialización segura.
-2. **No hay palabras posteriores a `k`.** Si `L_i` leyera `D_j[i]`, con `j > k`,
-   adquiriría esa escritura Release. Como `B_j` precede a `D_j[i]` y `L_i`
-   precede a `Z`, también `B_j` ocurriría antes de `Z` según *happens-before*.
-   Entonces `Z` no podría leer `C_k`, anterior a `B_j` en el contador. El intento
-   no podría aceptarse.
+1. **No word predates version `k`.** `D_k[i]` precedes `C_k`. The reader's
+   `A` acquires `C_k` and precedes `L_i`. Thus `D_k[i]` happens-before
+   `L_i`, which reads that store or a later one. For `k = 0`, safe
+   initialization establishes the bound.
+2. **No word comes from a version later than `k`.** If `L_i` read from
+   `D_j[i]` with `j > k`, it would acquire that Release store. Since `B_j`
+   precedes `D_j[i]` and `L_i` precedes `Z`, `B_j` would happen-before
+   `Z`. Then `Z` could not read `C_k`, which precedes `B_j` in the
+   counter's modification order. The attempt could not be accepted.
 
-Las palabras aceptadas pertenecen, por ello, a `k`. El segundo límite necesita
-Release/Acquire **en cada palabra**; mantener esos órdenes solo en el contador
-no conserva este argumento. No depende de que los valores de versiones
-distintas sean numéricamente diferentes.
+All accepted words therefore belong to `k`. The upper bound requires
+Release/Acquire **on each word**. Applying these orderings only to the counter
+would invalidate the argument. Distinct versions may contain equal numeric values.
 
-## Presupuesto, progreso y frescura
+## Budget, progress, and freshness
 
-`try_read(B)` realiza como máximo `B × (N + 2)` cargas atómicas y usa O(N)
-memoria temporal. `B = 0` devuelve error sin cargas; `N = 0` admite un contenido
-vacío. El campo `Snapshot.attempts` cuenta los intentos utilizados. La escritura
-hace una carga y, como máximo, un CAS, `N` escrituras y una publicación.
+`try_read(B)` performs at most `B × (N + 2)` atomic loads and uses O(N)
+temporary storage. `B = 0` returns an error without any loads. `N = 0` permits
+an empty payload. `Snapshot.attempts` records the number of attempts used. A
+write performs one load and at most one CAS, `N` payload stores, and one publication.
 
-Estas cotas cuentan operaciones del programa. Un escritor suspendido con versión
-impar puede agotar todos los intentos del lector y provocar contención en otros
-escritores. No hay garantía de éxito, equidad ni latencia máxima. Los atómicos de
-Rust disponibles son *lock-free*, pero sus operaciones no tienen una garantía
-general *wait-free*. [Portabilidad de los atómicos de Rust](https://doc.rust-lang.org/std/sync/atomic/index.html#portability).
+These bounds count program operations. A writer suspended while the counter is
+odd can exhaust every reader attempt and cause contention for other writers.
+Success, fairness, and maximum latency are not guaranteed. Available Rust
+atomics are *lock-free*. Their operations have no general *wait-free* guarantee.
+[Rust atomic portability](https://doc.rust-lang.org/std/sync/atomic/index.html#portability).
 
-Una lectura aceptada puede ser antigua: `N` mide palabras y `B` mide intentos;
-ninguno limita su edad o la distancia a la última versión. La API no incorpora
-un contrato de frescura en tiempo real.
+An accepted read can be stale. `N` counts words and `B` counts attempts.
+Neither bounds the age of the snapshot or its distance from the latest version.
+The API provides no real-time freshness guarantee.
 
-## Qué comprueba el modelo finito
+## What the finite model checks
 
-[`tests/seqlock_model.rs`](../tests/seqlock_model.rs) fija dos escritores
-exitosos y serializados, dos palabras escritas en el mismo orden y un lector
-con un único intento que comienza en par. Enumera `3 × 3 × 3 × 5 = 135`
-combinaciones de fuentes de lectura, incluidas modificaciones antiguas. Las
-palabras contienen etiquetas de generación para hacer visibles las mezclas.
+[`tests/seqlock_model.rs`](../tests/seqlock_model.rs) fixes two successful,
+serialized writers, two words written in the same order, and one reader with a
+single attempt that starts at an even counter. It enumerates
+`3 × 3 × 3 × 5 = 135` combinations of read sources, including old modifications.
+Generation tags in the words make mixed versions observable.
 
-El modelo construye *happens-before*, descarta ciclos y lecturas de escrituras
-posteriores según esa relación, verifica cuatro reglas de coherencia por objeto
-y comprueba el predecesor inmediato del CAS. Sus aserciones exigen que toda
-observación permitida y aceptada coincida con su versión. También admiten
-versiones antiguas coherentes y mezclas rechazadas. Como control negativo, con
-contenido Relaxed admiten `before = after = 0` y palabras de generaciones
-`[0, 1]`.
+The model constructs *happens-before*, rejects cycles and reads from writes
+that follow the load in that relation, checks four per-object coherence rules,
+and checks the immediate predecessor of the CAS. Its assertions require every
+permitted, accepted observation to match its version. They also allow coherent
+stale versions and rejected mixed reads. As a negative control, Relaxed payload
+ordering permits `before = after = 0` with word generations `[0, 1]`.
 
-El modelo no importa ni ejecuta la implementación: un cambio de sus órdenes
-atómicos podría dejar estas pruebas verdes. Tampoco explora historias
-arbitrarias, todos los comportamientos de Rust/C++20, planificación, progreso,
-frescura, desbordamiento ni generación de instrucciones. La comprobación finita
-y el argumento anterior son evidencia limitada del protocolo; no constituyen
-una validación formal de Axiom-MM ni de una semántica completa del lenguaje.
+The model neither imports nor executes the implementation. Changing the
+implementation's atomic orderings could leave these tests passing. The model
+does not explore arbitrary histories, all Rust/C++20 behaviors, scheduling,
+progress, freshness, overflow, or instruction generation. The finite check and
+the argument give bounded evidence for this protocol. Formal validation of
+Axiom-MM or of the full language semantics is outside their scope.

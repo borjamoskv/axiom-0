@@ -5,38 +5,38 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("No se pudo completar el ejemplo: {error}");
+            eprintln!("Example failed: {error}");
             ExitCode::FAILURE
         }
     }
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
-    // Cada lectura dispone de un máximo de ocho intentos, sin reintentos externos.
+    // Each read gets at most eight attempts. The caller does not retry.
     const READ_BUDGET: usize = 8;
     let cell = SeqlockCell::<usize, 2>::new([10, 20]);
     let initial = cell.try_read(READ_BUDGET)?;
     println!(
-        "Inicial: valor={:?}; versión={}; intentos={}",
+        "Initial: value={:?}; version={}; attempts={}",
         initial.value, initial.version, initial.attempts,
     );
 
-    // La escritura sustituye el valor completo y devuelve la versión publicada.
-    // Si hay contención o se agotan las versiones, propagamos el error y terminamos.
+    // Writing replaces the entire value and returns the published version.
+    // Propagate contention or version exhaustion to the caller.
     let version = cell.try_write([21, 42])?;
-    println!("Actualización publicada en la versión {version}");
+    println!("Published update at version {version}");
 
     let snapshot = cell.try_read(READ_BUDGET)?;
     println!(
-        "Actualizado: valor={:?}; versión={}; intentos={}",
+        "Updated: value={:?}; version={}; attempts={}",
         snapshot.value, snapshot.version, snapshot.attempts,
     );
 
-    // Un presupuesto de cero permite observar un error de lectura de forma
-    // determinista. La aplicación decide cómo tratarlo; aquí solo lo mostramos.
+    // A zero budget deterministically produces a read error.
+    // The application chooses how to handle it. This example prints it.
     match cell.try_read(0) {
-        Err(error) => println!("Lectura sin presupuesto: {error}"),
-        Ok(_) => return Err("una lectura sin presupuesto no debe completarse".into()),
+        Err(error) => println!("Read with zero attempt budget: {error}"),
+        Ok(_) => return Err("a read with zero attempt budget must fail".into()),
     }
     Ok(())
 }
