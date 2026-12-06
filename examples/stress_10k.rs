@@ -10,12 +10,12 @@ use std::thread;
 use std::time::Instant;
 
 fn main() {
-    println!("=== AXIOM-0: STRESS TEST DE 10.000 ITERACIONES ===");
+    println!("=== AXIOM-0: 10,000-ITERATION STRESS TEST ===");
 
     // -------------------------------------------------------------
-    // FASE 1: Seqlock Concurrente Ring-0 (10.000 Commits bajo contención)
+    // Phase 1: concurrent Ring-0 seqlock (10,000 commits under contention)
     // -------------------------------------------------------------
-    println!("\n[1/3] Lanzando 10.000 iteraciones concurrentes en Seqlock SPMC (64B)...");
+    println!("\n[1/3] Running 10,000 concurrent SPMC seqlock iterations (64 B)...");
     const WRITERS: usize = 4;
     const READERS: usize = 4;
     const TOTAL_COMMITS: usize = 10_000;
@@ -70,11 +70,7 @@ fn main() {
                     match cell.try_read(16) {
                         Ok(snap) => {
                             let v = snap.value[0];
-                            assert_eq!(
-                                snap.value,
-                                [v, v * 2, v * 3, v * 4],
-                                "Lectura rota (Torn Read) detectada!"
-                            );
+                            assert_eq!(snap.value, [v, v * 2, v * 3, v * 4], "Torn read detected!");
                             valid_reads += 1;
                         }
                         Err(ReadError::RetryBudgetExhausted { .. }) => {
@@ -105,21 +101,21 @@ fn main() {
 
     let elapsed_seqlock = t0.elapsed();
     println!(
-        "  -> Commits verificados: {}/{}",
+        "  -> Verified commits: {}/{}",
         total_committed, TOTAL_COMMITS
     );
-    println!("  -> Contenciones resueltas: {}", total_contentions);
-    println!("  -> Lecturas consistentes sin rotura: {}", total_reads);
+    println!("  -> Contention events resolved: {}", total_contentions);
+    println!("  -> Coherent reads: {}", total_reads);
     println!(
-        "  -> Rendimiento Seqlock: {:.2?} ({:.1} ns/commit)",
+        "  -> Seqlock timing: {:.2?} ({:.1} ns/commit)",
         elapsed_seqlock,
         elapsed_seqlock.as_nanos() as f64 / TOTAL_COMMITS as f64
     );
 
     // -------------------------------------------------------------
-    // FASE 2: Evaluador NbE Dependiente (10.000 Reducciones Beta-Eta)
+    // Phase 2: dependent NbE evaluator (10,000 beta/eta reductions)
     // -------------------------------------------------------------
-    println!("\n[2/3] Ejecutando 10.000 reducciones y equivalencias NbE en Arena afín...");
+    println!("\n[2/3] Running 10,000 NbE reductions and equivalence checks in the arena...");
     let t_nbe = Instant::now();
 
     for _ in 0..10_000 {
@@ -148,17 +144,17 @@ fn main() {
         assert!(is_equiv);
     }
     let elapsed_nbe = t_nbe.elapsed();
-    println!("  -> Reducciones NbE verificadas: 10.000/10.000");
+    println!("  -> Verified NbE reductions: 10,000/10,000");
     println!(
-        "  -> Rendimiento NbE: {:.2?} ({:.1} ns/reducción)",
+        "  -> NbE timing: {:.2?} ({:.1} ns/reduction)",
         elapsed_nbe,
         elapsed_nbe.as_nanos() as f64 / 10_000.0
     );
 
     // -------------------------------------------------------------
-    // FASE 3: Parser / Lexer Pipeline (10.000 Ciclos de Parseo)
+    // Phase 3: lexer and parser pipeline (10,000 parses)
     // -------------------------------------------------------------
-    println!("\n[3/3] Ejecutando 10.000 ciclos de Lexer + Parser...");
+    println!("\n[3/3] Running 10,000 lexer and parser cycles...");
     let source = "(fn :^1 x -> x) ()";
     let t_parse = Instant::now();
 
@@ -171,19 +167,19 @@ fn main() {
         assert_eq!(ast.expression_count(), 4);
     }
     let elapsed_parse = t_parse.elapsed();
-    println!("  -> Expresiones parseadas: 10.000/10.000");
+    println!("  -> Expressions parsed: 10,000/10,000");
     println!(
-        "  -> Rendimiento Parser: {:.2?} ({:.1} ns/parse)",
+        "  -> Parser timing: {:.2?} ({:.1} ns/parse)",
         elapsed_parse,
         elapsed_parse.as_nanos() as f64 / 10_000.0
     );
 
     println!("\n=======================================================");
-    println!(" RESULTADO: 30.000/30.000 OPERACIONES CERTIFICADAS (0 ERRORES)");
+    println!(" Result: 30,000/30,000 operations completed (0 errors)");
     println!(
-        " TIEMPO TOTAL DE EJECUCIÓN: {:.2?}",
+        " Total execution time: {:.2?}",
         elapsed_seqlock + elapsed_nbe + elapsed_parse
     );
-    println!(" MEMORIA AFÍN / LEAKS: 0 bytes (Garantizado en Arena stack/vector)");
+    println!(" Affine memory / leaks: 0 bytes (stack/vector arena)");
     println!("=======================================================");
 }

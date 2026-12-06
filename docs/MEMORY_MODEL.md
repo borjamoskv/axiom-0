@@ -1,9 +1,9 @@
-# Ruta A: instantáneas atómicas con intentos acotados
+# Path A: atomic snapshots with bounded attempts
 
-Implementación: `src/seqlock.rs`. Es un componente experimental para Axiom-MM;
-no define por sí solo la semántica completa de memoria del lenguaje.
+The implementation in `src/seqlock.rs` is an experimental Axiom-MM component.
+Its contract covers the snapshot cell. The full language memory model has a broader scope.
 
-## Contrato
+## Contract
 
 ```rust
 SeqlockCell<T, const N: usize>::new(value: [T; N])
@@ -11,128 +11,128 @@ cell.try_read(attempts: usize) -> Result<Snapshot<T, N>, ReadError>
 cell.try_write(value: [T; N]) -> Result<usize, WriteError>
 ```
 
-`T` está limitado mediante un trait sellado a escalares con atómico nativo:
-`bool`, enteros de 8/16/32/64 bits e `isize/usize`, según el soporte del destino.
-`N` es el número de palabras del contenido `[T; N]`. Una estructura arbitraria
-debe convertirse explícitamente a palabras fuera de la celda; no hay
-reinterpretación de memoria, punteros recuperados de enteros ni callbacks.
+A sealed trait restricts `T` to scalars with native atomics on the target:
+`bool`, 8-, 16-, 32-, and 64-bit integers, and `isize/usize`. The payload
+`[T; N]` contains `N` words. Callers must explicitly convert other structures
+to words outside the cell. The protocol uses no memory reinterpretation,
+pointers reconstructed from integers, or callbacks.
 
-Una instantánea correcta devuelve el contenido íntegro de la versión indicada.
-Puede ser antigua: el contrato no impone frescura, edad máxima ni un límite a la
-distancia entre versiones. `attempts` limita los intentos de lectura, no la
-debilidad del modelo de memoria. Un error de escritura no modifica el contenido
-por parte de esa llamada; otros escritores pueden modificarlo concurrentemente.
+A successful snapshot contains the entire payload of the reported version.
+It may be stale. The contract imposes no maximum age or version lag.
+`attempts` bounds the number of read attempts, independently of memory ordering.
+A failed write leaves the payload untouched by that call. Other writers can
+still modify it concurrently.
 
-Las lecturas volátiles no son operaciones atómicas de sincronización entre
-hilos; por eso el contenido utiliza atómicos reales.
-[Documentación de Rust sobre `read_volatile`](https://doc.rust-lang.org/std/ptr/fn.read_volatile.html).
+The payload uses atomic words because volatile reads do not synchronize threads.
+[Rust documentation for `read_volatile`](https://doc.rust-lang.org/std/ptr/fn.read_volatile.html).
 
-## Protocolo
+## Protocol
 
-Estado inicial: contador `0`, palabras inicializadas antes de compartir la celda
-mediante los mecanismos seguros habituales de Rust.
+The counter starts at `0`. All words are initialized before the cell is shared
+through Rust's usual safe publication mechanisms.
 
-| Operación | Orden |
+| Operation | Ordering |
 |---|---|
-| Lectura inicial/final del contador | Acquire |
-| Adquisición del escritor: CAS fuerte `2k → 2k+1` | AcqRel; fallo Acquire |
-| Escritura de cada palabra | Release |
-| Lectura de cada palabra | Acquire |
-| Publicación de la nueva versión `2k+2` | Release |
+| Initial and final counter loads | Acquire |
+| Writer acquisition: strong CAS `2k → 2k+1` | AcqRel on success, Acquire on failure |
+| Store to each payload word | Release |
+| Load from each payload word | Acquire |
+| Publish the new version `2k+2` | Release |
 
-El lector descarta el intento si observa un contador impar. En otro caso copia
-las palabras y vuelve a leer el contador. Acepta únicamente si ambos valores
-coinciden. El escritor comprueba `checked_add(2)` antes de adquirir; al alcanzar
-`usize::MAX - 1`, conserva la última versión legible y rechaza nuevas escrituras.
+The reader discards an attempt if the initial counter is odd. Otherwise it copies
+the words and reads the counter again. It accepts only if both counter values
+match. The writer checks `checked_add(2)` before acquisition. At
+`usize::MAX - 1`, the last version remains readable and further writes fail.
 
-La sección del escritor solo contiene operaciones atómicas de primitivos e
-iteración sobre un array fijo. No contiene código del usuario, asignaciones de
-memoria dinámica ni operaciones falibles. Los campos privados impiden saltarse
-el protocolo. Un escritor suspendido tras adquirir puede mantener el contador
-impar; no existe recuperación automática ni espera hasta que se libere.
+The writer's critical section contains only primitive atomic operations and
+iteration over a fixed-size array. It runs no user code, allocates no memory,
+and contains no fallible operations. Private fields enforce the protocol. A
+writer suspended after acquisition can leave the counter odd. The cell provides
+neither automatic recovery nor a blocking wait for release.
 
-## Argumento de coherencia
+## Coherence argument
 
-Este argumento es una derivación del protocolo, no una certificación mediante un
-asistente de pruebas. Rust describe sus atómicos con las reglas de C++20.
-[Modelo atómico de Rust](https://doc.rust-lang.org/std/sync/atomic/index.html#memory-model-for-atomic-accesses).
+The following argument derives coherence from the protocol. It has not been
+checked by a proof assistant. Rust specifies its atomics using the C++20 rules.
+[Rust atomic memory model](https://doc.rust-lang.org/std/sync/atomic/index.html#memory-model-for-atomic-accesses).
 
-Denotamos `sb` el orden dentro del hilo, `sw` la sincronización Release/Acquire y
-`hb` su cierre transitivo. Sean:
+Let `sb` denote sequenced-before within a thread, `sw` the synchronizes-with
+relation between Release and Acquire, and `hb` their transitive closure. Let:
 
-- `B_j`: CAS que adquiere la escritura de la versión `j`.
-- `D_j[i]`: escritura de su palabra `i`.
-- `C_j`: publicación de su contador par `2j`.
-- `A`, `L_i`, `Z`: lecturas inicial, de palabra y final del lector.
+- `B_j` be the CAS that acquires the cell for writing version `j`.
+- `D_j[i]` be the store to word `i` of that version.
+- `C_j` be the publication of its even counter `2j`.
+- `A`, `L_i`, and `Z` be the reader's initial counter load, load of word `i`,
+  and final counter load, respectively.
 
-Supongamos que `A` observa `C_k` y que el intento termina aceptado (`Z = A`).
+Suppose `A` observes `C_k` and the reader accepts the attempt (`Z = A`).
 
-**No puede observar palabras anteriores a `k`.** Para cada palabra:
+**No word can come from a version earlier than `k`.** For each word:
 
 ```text
 D_k[i] --sb--> C_k --sw--> A --sb--> L_i
 ```
 
-Por tanto, `D_k[i] hb L_i`. La coherencia escritura-lectura obliga a observar esa
-escritura o una posterior. Para `k = 0`, la inicialización segura establece el
-límite inferior correspondiente.
-[Regla de coherencia escritura-lectura](https://eel.is/c++draft/intro.races#14).
+Thus `D_k[i] hb L_i`. Write-read coherence requires the load to observe that
+store or a later one. For `k = 0`, safe initialization establishes the lower bound.
+[Write-read coherence](https://eel.is/c++draft/intro.races#14).
 
-**Tampoco puede observar palabras posteriores a `k`.** Si `L_i` toma su valor de
-`D_j[i]`, con `j > k`, se obtiene:
+**No word can come from a version later than `k`.** If `L_i` reads from
+`D_j[i]` for `j > k`, then:
 
 ```text
 B_j --sb--> D_j[i] --sw--> L_i --sb--> Z
 ```
 
-Luego `B_j hb Z`. La misma regla impide que `Z` devuelva `C_k`, anterior a `B_j`
-en el orden de modificaciones del contador. Esto contradice la aceptación.
-Así, todas las palabras de una lectura aceptada pertenecen a `k`. Esta segunda
-cadena requiere Release/Acquire en el contenido; degradarlo a Relaxed invalida
-el argumento. No hace falta una barrera adicional con estos órdenes.
-[Sincronización Release/Acquire](https://eel.is/c++draft/atomics.order#2).
+Hence `B_j hb Z`. The same coherence rule prevents `Z` from reading `C_k`,
+which precedes `B_j` in the counter's modification order. This contradicts
+acceptance. Every word in an accepted snapshot therefore belongs to `k`. The
+second chain requires Release/Acquire on the payload. Relaxed ordering would
+invalidate the argument. These orderings require no additional fence.
+[Release/Acquire synchronization](https://eel.is/c++draft/atomics.order#2).
 
-El CAS es una operación de lectura-modificación-escritura que lee la modificación
-inmediatamente anterior del contador. Dos escritores no pueden adquirir el
-mismo par. Al no reutilizar versiones, la igualdad de contadores no sufre ABA.
-[Regla para RMW](https://eel.is/c++draft/atomics.order#11).
+A successful CAS is a read-modify-write operation that reads the counter's
+immediately preceding modification. Two writers cannot acquire the same even
+value. Versions are never reused, so counter equality is immune to ABA.
+[Read-modify-write rule](https://eel.is/c++draft/atomics.order#11).
 
-## Coste y progreso
+## Cost and progress
 
-Con presupuesto `B` y `N` palabras:
+For an attempt budget of `B` and a payload of `N` words:
 
-- Lectura: como máximo `B × (N + 2)` cargas atómicas; memoria temporal O(N).
-- Escritura: una carga, como máximo un CAS, `N` stores y una publicación; O(N).
-- Creación y almacenamiento de la celda: O(N), sin dependencias externas.
-- Presupuesto cero: error inmediato, sin lecturas atómicas.
-- `N = 0`: contenido vacío válido, con versiones e intentos igualmente acotados.
+- A read uses at most `B × (N + 2)` atomic loads and O(N) temporary storage.
+- A write uses one load, at most one CAS, `N` stores and one publication, taking O(N) operations.
+- Cell construction and storage cost O(N) and require no external dependencies.
+- A zero budget returns an error immediately, without atomic loads.
+- `N = 0` is a valid empty payload with the same version and attempt bounds.
 
-Son límites de operaciones del programa. No garantizan latencia física máxima,
-éxito bajo contención ni progreso wait-free. Los atómicos disponibles de Rust son
-lock-free, pero una operación puede contener reintentos a nivel de implementación.
-[Garantías de portabilidad](https://doc.rust-lang.org/std/sync/atomic/index.html#portability).
+These bounds count program operations. They guarantee neither maximum elapsed
+time, success under contention, nor wait-free progress. Atomics available in
+Rust are lock-free, but the implementation may retry an individual operation.
+[Rust atomic portability guarantees](https://doc.rust-lang.org/std/sync/atomic/index.html#portability).
 
-La cota del elaborador sigue siendo la del fragmento simplemente tipado: este
-módulo no introduce conversión dependiente ni normalización.
+The elaborator's bound remains that of the simply typed fragment. This module
+introduces neither dependent conversion nor normalization.
 
-## Evidencia y alcance de las pruebas
+## Test evidence and scope
 
-- Pruebas unitarias fuerzan un escritor detenido a mitad de publicación y el
-  último contador par. Comprueban fallo acotado, contenido intacto tras rechazo y
-  ausencia de desbordamiento.
-- Las pruebas de API cubren valores extremos, cada escalar soportado, arrays
-  vacíos, presupuesto cero y versiones sucesivas.
-- La prueba concurrente utiliza cuatro escritores y cuatro lectores. Cada
-  instantánea aceptada se contrasta con el contenido registrado para su versión;
-  la versión final se contrasta con el número de escrituras exitosas.
-- El modelo finito de `tests/seqlock_model.rs` explora observaciones de dos
-  escritores serializados, dos palabras y un lector. Incluye observaciones
-  atrasadas y un control negativo con contenido Relaxed que admite mezcla.
+- Unit tests pause a writer during publication and exercise the last even
+  counter. They check bounded failure, an unchanged payload after rejection,
+  and the absence of overflow.
+- API tests cover extreme values, each supported scalar, empty arrays, a zero
+  attempt budget, and successive versions.
+- The concurrent test runs four writers and four readers. It compares each
+  accepted snapshot with the recorded payload for its version and checks the
+  final version against the number of successful writes.
+- The finite model in `tests/seqlock_model.rs` explores observations by one
+  reader with two serialized writers and two words. It includes stale reads and
+  a negative control where Relaxed payload ordering permits mixed versions.
 
-El modelo es independiente del ejecutable: no instrumenta sus atómicos ni explora
-todo Rust/C++20. Las pruebas concurrentes cubren ejecuciones reales del destino
-local, no todos los comportamientos de otros procesadores. El argumento anterior
-y las pruebas son evidencias complementarias con estos límites explícitos.
+The model runs independently of the executable. It neither instruments the
+implementation's atomics nor explores all Rust/C++20 behaviors. Concurrent
+tests exercise actual executions on the local target. Other processors may
+exhibit additional behaviors. The argument and the tests provide complementary
+evidence within these limits.
 
 ```sh
 cargo test --offline

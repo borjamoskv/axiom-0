@@ -85,26 +85,26 @@ flowchart TD
 ├── Cargo.toml
 ├── Cargo.lock
 ├── src/
-│   ├── lib.rs              # Exportaciones públicas de Ring-0
-│   ├── main.rs             # Punto de entrada interactivo REPL
-│   ├── ast.rs              # Arena continua de expresiones y niveles De Bruijn
-│   ├── lexer.rs            # Transductor léxico zero-copy con anotaciones QTT
-│   ├── parser.rs           # Parser recursivo, comandos globales let y binders
-│   ├── eval.rs             # Normalización por Evaluación (NbE), Valores y Cierres
-│   ├── elaborator.rs       # Verificador bidireccional, subtipado cumulativo y álgebra QTT
-│   ├── repl.rs             # Bucle interactivo de alta exergía con estado global
+│   ├── lib.rs              # Public Ring-0 exports
+│   ├── main.rs             # Interactive REPL entry point
+│   ├── ast.rs              # Contiguous expression arena and de Bruijn levels
+│   ├── lexer.rs            # Zero-copy lexer with QTT annotations
+│   ├── parser.rs           # Recursive parser, global let declarations, and binders
+│   ├── eval.rs             # Normalization by Evaluation (NbE), values, and closures
+│   ├── elaborator.rs       # Bidirectional checking, cumulative subtyping, and QTT algebra
+│   ├── repl.rs             # Interactive loop with global state
 │   └── seqlock.rs          # Core-only atomic snapshots with bounded attempts
 ├── docs/
-│   ├── MEMORY_MODEL.md     # Contrato formal y garantías de coherencia secuencial
+│   ├── MEMORY_MODEL.md     # Atomic ordering contract and snapshot coherence guarantees
 │   └── snapshot-protocol.md
 ├── examples/
-│   ├── snapshot.rs         # Demostración del protocolo de instantáneas
-│   ├── stress_10k.rs       # Prueba de carga de 10.000 iteraciones
+│   ├── snapshot.rs         # Snapshot protocol example
+│   ├── stress_10k.rs       # 10,000-iteration load test
 │   ├── stress_10k_rigorous.rs
-│   └── stress_popperian_10k.rs # Falsación empírica masiva generativa
+│   └── stress_popperian_10k.rs # Generative falsification stress test
 └── tests/
-    ├── qtt_nbe.rs          # Verificación formal de NbE, QTT, universos y eta-igualdad
-    ├── seqlock.rs          # Concurrencia, contención y exhaustión de versiones
+    ├── qtt_nbe.rs          # Tests for NbE, QTT, universes, and eta equality
+    ├── seqlock.rs          # Concurrency, contention, and version exhaustion
     ├── seqlock_contract.rs
     ├── seqlock_handoff.rs
     ├── seqlock_model.rs
@@ -113,13 +113,13 @@ flowchart TD
 
 ---
 
-## 1. Fundamentos Teóricos y Semántica
+## 1. Type theory and semantics
 
-### Semianillo Cuantitativo (QTT)
-El cálculo modela recursos físicos mediante cantidades $\rho \in \{0, 1, \omega\}$:
-- **`0` (Erased)**: Término puramente computacional/estático en tiempo de compilación. Borrado en tiempo de ejecución.
-- **`1` (Linear)**: Consumo unívoco obligatorio. Prohibida la duplicación o el descarte (*drop*).
-- **`\omega` (Unrestricted)**: Uso libre/afín (cero o más apariciones).
+### Quantity semiring (QTT)
+The calculus tracks resource use with quantities $\rho \in \{0, 1, \omega\}$:
+- **`0` (erased)**: A compile-time term with no runtime uses.
+- **`1` (linear)**: The term must be used exactly once. Duplicating or dropping it is an error.
+- **`\omega` (unrestricted)**: The term may be used any number of times, including zero.
 
 ```text
     + | 0  1  ω           × | 0  1  ω
@@ -129,53 +129,53 @@ El cálculo modela recursos físicos mediante cantidades $\rho \in \{0, 1, \omeg
     ω | ω  ω  ω           ω | 0  ω  ω
 ```
 
-### Normalización por Evaluación (NbE)
-La conversión no opera mediante sustituciones sintácticas ingenuas $O(2^n)$, sino proyectando la sintaxis muerta (`ExprId`) sobre el territorio semántico vivo (`Value`):
-- Cierres semánticos de entorno diferido: `Closure { env, body }`.
-- Valores neutrales para variables libres: `Neutral::Var(Level)` y aplicaciones neutrales encadenadas.
-- Conversión semántica completa con **$\beta$-reducción** y **$\eta$-igualdad funcional** (`\x. f x == f`).
+### Normalization by Evaluation (NbE)
+Conversion evaluates syntax (`ExprId`) into semantic values (`Value`). This avoids repeatedly substituting syntax trees, which can grow exponentially with naive substitution.
+- Closures capture an environment and a deferred body: `Closure { env, body }`.
+- Neutral values represent free variables (`Neutral::Var(Level)`) and chains of neutral applications.
+- Semantic conversion supports **$\beta$-reduction** and **function $\eta$-equality** (`\x. f x == f`).
 
-### Estratificación de Universos y Subtipado Cumulativo
-Para erradicar la Paradoja de Girard (Burali-Forti en teoría de tipos), los universos están estratificados:
+### Universe stratification and cumulative subtyping
+The universe hierarchy prevents the self-reference underlying Girard's paradox:
 $$\mathrm{Type}_0 : \mathrm{Type}_1 : \mathrm{Type}_2 : \dots : \mathrm{Type}_n : \mathrm{Type}_{n+1}$$
-- `type n` sintetiza estrictamente a `Value::Universe(n + 1)`.
-- Se implementa **Subtipado Cumulativo**: $\mathrm{Type}_i \le \mathrm{Type}_j \iff i \le j$.
-- El supremo de un producto dependiente satisface:
+- `type n` synthesizes to `Value::Universe(n + 1)`.
+- **Cumulative subtyping** satisfies $\mathrm{Type}_i \le \mathrm{Type}_j \iff i \le j$.
+- The universe level of a dependent product is the maximum of the domain and codomain levels:
   $$\Pi (x : \mathrm{Type}_u) \to \mathrm{Type}_v : \mathrm{Type}_{\max(u, v)}$$
 
 ---
 
-## 2. Sintaxis y REPL
+## 2. Syntax and REPL
 
-El REPL (`cargo run`) expone un entorno global persistente:
+The REPL (`cargo run`) retains global definitions across commands. Closure bodies and expression IDs are abbreviated below.
 
-```rust
-=== AXIOM-0 REPL (Singularidad NbE) ===
-Modo de Alta Exergía Activo. Presiona Ctrl+C para salir.
+```text
+=== AXIOM-0 REPL ===
+Enter expressions or let definitions. Use exit, quit, or Ctrl+D to exit.
 
-# Declaración lineal de identidad polimórfica:
+# Define a linear identity function:
 > let id : fn :^1 (x: type 0) -> type 0 = fn :^1 x -> x;
-id definido.
-==> Val: Lam(One, Closure { ... })
-    Typ: Pi(One, Universe(0), Closure { ... })
+id defined.
+==> Val: Lam(Explicit, One, Closure { ... })
+    Typ: Pi(Explicit, One, Universe(0), Closure { ... })
 
-# Aplicación reducida por NbE:
+# NbE reduces the application:
 > id UnitType
 ==> Val: UnitType
     Typ: Universe(0)
 
-# Falsación de borrado: variable de tipo 0 usada computacionalmente falla
+# Using an erased variable at runtime fails:
 > let leak : fn :^0 (x: type 0) -> type 0 = fn :^0 x -> x;
-Error de Tipado en Let: UsageMismatch { declared: Zero, observed: One }
+Type error in let: UsageMismatch { expr: ..., declared: Zero, observed: One }
 
-# Falsación lineal: variable lineal descartada (drop) falla
+# Dropping a linear variable fails:
 > let drop : fn :^1 (x: type 0) -> type 1 = fn :^1 x -> type 0;
-Error de Tipado en Let: UsageMismatch { declared: One, observed: Zero }
+Type error in let: UsageMismatch { expr: ..., declared: One, observed: Zero }
 ```
 
 ---
 
-## 3. Modelo Atómico Axiom-MM (`seqlock.rs`)
+## 3. Axiom-MM atomic model (`seqlock.rs`)
 
 `SeqlockCell<T, N>` provides coherent snapshots of native atomic words using
 Acquire/Release ordering and an explicit read-attempt budget. `try_read(B)` uses

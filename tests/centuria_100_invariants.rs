@@ -1,7 +1,7 @@
-//! Centuria de AXIOM-0: 100 Teoremas e Invariantes Formales No Redundantes.
+//! AXIOM-0: 100 distinct theorems and formal invariants.
 //!
-//! Cada teorema certifica una propiedad matemática, lógica o computacional única
-//! en el micro-núcleo QTT, estructurada en 10 dominios canónicos de 10 teoremas cada uno.
+//! Each test checks a mathematical, logical, or computational property of the
+//! QTT kernel. The suite groups the tests into ten domains of ten cases each.
 
 use micro_axiom_0::ast::{Ast, Command, Expr, Level, Quantity};
 use micro_axiom_0::elaborator::{
@@ -28,7 +28,7 @@ fn parse_cmd(ast: &mut Ast, src: &str, names: &[String]) -> Command {
 }
 
 // ============================================================================
-// DOMINIO I: ÁLGEBRA DE LA IGUALDAD PROPOSICIONAL (TEOREMAS 001 - 010)
+// DOMAIN I: PROPOSITIONAL EQUALITY (THEOREMS 001 - 010)
 // ============================================================================
 
 #[test]
@@ -167,7 +167,7 @@ fn thm_010_transport_predicate() {
 }
 
 // ============================================================================
-// DOMINIO II: ARITMÉTICA DE PEANO Y RECURSIÓN NbE (TEOREMAS 011 - 020)
+// DOMAIN II: PEANO ARITHMETIC AND NbE RECURSION (THEOREMS 011 - 020)
 // ============================================================================
 
 #[test]
@@ -342,7 +342,7 @@ fn thm_020_mul_distributivity_concrete() {
 }
 
 // ============================================================================
-// DOMINIO III: LÓGICA BOOLEANA Y CONDICIONALES (TEOREMAS 021 - 030)
+// DOMAIN III: BOOLEAN LOGIC AND CONDITIONALS (THEOREMS 021 - 030)
 // ============================================================================
 
 #[test]
@@ -472,7 +472,7 @@ fn thm_030_bool_xor_nilpotent() {
 }
 
 // ============================================================================
-// DOMINIO IV: PARES DEPENDIENTES (SIGMA) Y PROYECCIONES (TEOREMAS 031 - 040)
+// DOMAIN IV: DEPENDENT PAIRS (SIGMA) AND PROJECTIONS (THEOREMS 031 - 040)
 // ============================================================================
 
 #[test]
@@ -581,7 +581,7 @@ fn thm_040_sigma_unit_absorption() {
 }
 
 // ============================================================================
-// DOMINIO V: CUANTIFICACIÓN LINEAL QTT Y SEMIANILLO Q (TEOREMAS 041 - 050)
+// DOMAIN V: LINEAR QUANTITIES AND THE QTT SEMIRING (THEOREMS 041 - 050)
 // ============================================================================
 
 #[test]
@@ -664,7 +664,7 @@ fn thm_050_qtt_erased_type_annotation() {
 }
 
 // ============================================================================
-// DOMINIO VI: JERARQUÍA Y CUMULATIVIDAD DE UNIVERSOS (TEOREMAS 051 - 060)
+// DOMAIN VI: UNIVERSE HIERARCHY AND CUMULATIVITY (THEOREMS 051 - 060)
 // ============================================================================
 
 #[test]
@@ -743,7 +743,7 @@ fn thm_060_girard_paradox_prevention() {
 }
 
 // ============================================================================
-// DOMINIO VII: COMBINADORES DE ORDEN SUPERIOR Y ÁLGEBRA SKI (TEOREMAS 061 - 070)
+// DOMAIN VII: HIGHER-ORDER COMBINATORS AND SKI ALGEBRA (THEOREMS 061 - 070)
 // ============================================================================
 
 #[test]
@@ -864,7 +864,7 @@ fn thm_070_beta_reduction_pi() {
 }
 
 // ============================================================================
-// DOMINIO VIII: IMPLÍCITOS Y RESOLUCIÓN DE METAVARIABLES (TEOREMAS 071 - 080)
+// DOMAIN VIII: IMPLICIT ARGUMENTS AND METAVARIABLE RESOLUTION (THEOREMS 071 - 080)
 // ============================================================================
 
 #[test]
@@ -1088,7 +1088,7 @@ fn thm_080_chained_implicits() {
 }
 
 // ============================================================================
-// DOMINIO IX: CONCURRENCIA Y SINCRONIZACIÓN SEQLOCK (TEOREMAS 081 - 090)
+// DOMAIN IX: CONCURRENCY AND SEQLOCK SYNCHRONIZATION (THEOREMS 081 - 090)
 // ============================================================================
 
 #[test]
@@ -1196,7 +1196,7 @@ fn thm_090_turbine_batch_parallel_determinism() {
 }
 
 // ============================================================================
-// DOMINIO X: META-TEOREMAS Y AISLAMIENTO DE GÖDEL-TURING (TEOREMAS 091 - 100)
+// DOMAIN X: METATHEOREMS AND GÖDEL-TURING ISOLATION (THEOREMS 091 - 100)
 // ============================================================================
 
 #[test]
@@ -1321,9 +1321,9 @@ fn thm_099_neutral_ind_suspension() {
 }
 
 #[test]
-fn thm_100_clausura_epistemica_omega() {
-    // Teorema 100 (Punto Fijo Omega): Clausura Epistémica Absoluta
-    // Verificación de que todo cálculo y demostración se reduce a forma canónica sin ciclos espurios
+fn thm_100_omega_canonical_forms() {
+    // Theorem 100 (Omega fixed point): canonical forms
+    // Check that the selected computation and proof reduce to canonical form without cycles.
     let mut ast = Ast::new();
     let term = parse_expr(&mut ast, "(fn x -> refl(x)) S(S(Z))", &[]);
     let val = eval(&ast, term, &[], None);
