@@ -25,6 +25,10 @@ pub enum Value {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Neutral {
     Var(Level),
+    /// A metavariable blocking an eliminator. A metavariable on its own stays a
+    /// [`Value::Meta`]; this head exists so that eliminating one yields a stuck
+    /// term instead of the scrutinee itself.
+    Meta(MetaId, Vec<Value>),
     If(Box<Neutral>, Box<Value>, Box<Value>),
     Ind(Box<Value>, Box<Value>, Box<Value>, Box<Neutral>),
     J(Box<Value>, Box<Value>, Box<Neutral>),
@@ -74,16 +78,20 @@ pub fn eval(
         Expr::Bool => Value::Bool,
         Expr::True => Value::True,
         Expr::False => Value::False,
-        Expr::If { cond, conseq, alt } => match eval(ast, cond, env, turbine) {
-            Value::True => eval(ast, conseq, env, turbine),
-            Value::False => eval(ast, alt, env, turbine),
-            Value::Neutral(n) => Value::Neutral(Neutral::If(
-                Box::new(n),
-                Box::new(eval(ast, conseq, env, turbine)),
-                Box::new(eval(ast, alt, env, turbine)),
-            )),
-            other => other,
-        },
+        Expr::If { cond, conseq, alt } => {
+            match scrutinee(ast, eval(ast, cond, env, turbine), turbine) {
+                Value::True => eval(ast, conseq, env, turbine),
+                Value::False => eval(ast, alt, env, turbine),
+                other => match stuck_head(other) {
+                    Ok(head) => Value::Neutral(Neutral::If(
+                        Box::new(head),
+                        Box::new(eval(ast, conseq, env, turbine)),
+                        Box::new(eval(ast, alt, env, turbine)),
+                    )),
+                    Err(other) => other,
+                },
+            }
+        }
         Expr::Sigma {
             quantity,
             domain,
@@ -100,16 +108,8 @@ pub fn eval(
             Box::new(eval(ast, first, env, turbine)),
             Box::new(eval(ast, second, env, turbine)),
         ),
-        Expr::Fst(body) => match eval(ast, body, env, turbine) {
-            Value::Pair(f, _) => *f,
-            Value::Neutral(n) => Value::Neutral(Neutral::Fst(Box::new(n))),
-            other => other,
-        },
-        Expr::Snd(body) => match eval(ast, body, env, turbine) {
-            Value::Pair(_, s) => *s,
-            Value::Neutral(n) => Value::Neutral(Neutral::Snd(Box::new(n))),
-            other => other,
-        },
+        Expr::Fst(body) => first_projection(ast, eval(ast, body, env, turbine), turbine),
+        Expr::Snd(body) => second_projection(ast, eval(ast, body, env, turbine), turbine),
         Expr::Universe(level) => Value::Universe(level),
         Expr::Pi {
             plicity,
@@ -147,21 +147,23 @@ pub fn eval(
             let f_val = {
                 let mut f_val = f_val;
                 if let Some(turbine) = turbine {
-                    let map = turbine
+                    // Copy the identifiers out: `apply` re-enters `eval`, which must
+                    // not find this read guard still held by its own thread.
+                    let implicits = turbine
                         .inserted_implicits
                         .read()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if let Some(implicits) = map.get(&expr) {
-                        for &imp in implicits {
-                            let imp_val = Value::Meta(imp, env.to_vec());
-                            f_val = apply(
-                                ast,
-                                crate::ast::Plicity::Implicit,
-                                f_val,
-                                imp_val,
-                                Some(turbine),
-                            );
-                        }
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&expr)
+                        .cloned();
+                    for imp in implicits.into_iter().flatten() {
+                        let imp_val = Value::Meta(imp, env.to_vec());
+                        f_val = apply(
+                            ast,
+                            crate::ast::Plicity::Implicit,
+                            f_val,
+                            imp_val,
+                            Some(turbine),
+                        );
                     }
                 }
                 f_val
@@ -173,14 +175,17 @@ pub fn eval(
         Expr::Hole => {
             #[cfg(feature = "std")]
             if let Some(turbine) = turbine {
-                let map = turbine
+                let meta = turbine
                     .expr_to_meta
                     .read()
-                    .unwrap_or_else(|e| e.into_inner());
-                return if let Some(&meta_id) = map.get(&expr) {
-                    Value::Meta(meta_id, Vec::new())
-                } else {
-                    Value::Neutral(Neutral::Var(Level(usize::MAX)))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&expr)
+                    .copied();
+                // A hole stands for a term of its whole local context, so every
+                // occurrence carries the environment it is evaluated under.
+                return match meta {
+                    Some(meta_id) => Value::Meta(meta_id, env.to_vec()),
+                    None => Value::Neutral(Neutral::Var(Level(usize::MAX))),
                 };
             }
             Value::Neutral(Neutral::Var(Level(usize::MAX)))
@@ -291,6 +296,14 @@ pub fn equiv(ast: &Ast, a: &Value, b: &Value, depth: usize) -> bool {
 pub fn equiv_neu(ast: &Ast, n1: &Neutral, n2: &Neutral, depth: usize) -> bool {
     match (n1, n2) {
         (Neutral::Var(l1), Neutral::Var(l2)) => l1 == l2,
+        (Neutral::Meta(m1, sp1), Neutral::Meta(m2, sp2)) => {
+            m1 == m2
+                && sp1.len() == sp2.len()
+                && sp1
+                    .iter()
+                    .zip(sp2.iter())
+                    .all(|(a, b)| equiv(ast, a, b, depth))
+        }
         (Neutral::If(c1, t1, e1), Neutral::If(c2, t2, e2)) => {
             equiv_neu(ast, c1, c2, depth) && equiv(ast, t1, t2, depth) && equiv(ast, e1, e2, depth)
         }
@@ -335,6 +348,106 @@ pub fn apply(
     }
 }
 
+/// Resolves a metavariable in scrutinee position through the hosted solver.
+///
+/// Only a [`Value::Meta`] can change, so canonical scrutinees take no lock.
+fn scrutinee(ast: &Ast, value: Value, turbine: Option<&crate::turbine::TurbineEngine>) -> Value {
+    #[cfg(feature = "std")]
+    if let (Value::Meta(..), Some(turbine)) = (&value, turbine) {
+        return turbine.force(ast, value);
+    }
+    #[cfg(not(feature = "std"))]
+    let _ = (ast, turbine);
+    value
+}
+
+/// Extracts the head an eliminator is stuck on. A canonical value is returned
+/// unchanged: it can only reach an eliminator in a term the checker rejected.
+fn stuck_head(value: Value) -> Result<Neutral, Value> {
+    match value {
+        Value::Neutral(head) => Ok(head),
+        Value::Meta(meta, spine) => Ok(Neutral::Meta(meta, spine)),
+        other => Err(other),
+    }
+}
+
+/// First projection of a pair value, shared by evaluation and by the typing
+/// rule for the second projection.
+pub(crate) fn first_projection(
+    ast: &Ast,
+    pair: Value,
+    turbine: Option<&crate::turbine::TurbineEngine>,
+) -> Value {
+    match scrutinee(ast, pair, turbine) {
+        Value::Pair(first, _) => *first,
+        other => match stuck_head(other) {
+            Ok(head) => Value::Neutral(Neutral::Fst(Box::new(head))),
+            Err(other) => other,
+        },
+    }
+}
+
+fn second_projection(
+    ast: &Ast,
+    pair: Value,
+    turbine: Option<&crate::turbine::TurbineEngine>,
+) -> Value {
+    match scrutinee(ast, pair, turbine) {
+        Value::Pair(_, second) => *second,
+        other => match stuck_head(other) {
+            Ok(head) => Value::Neutral(Neutral::Snd(Box::new(head))),
+            Err(other) => other,
+        },
+    }
+}
+
+/// Brings a value back to head normal form after metavariables were solved.
+///
+/// A term stuck on a metavariable stays as it was built when that metavariable
+/// is solved later: nothing re-runs its eliminators. This does, at the head
+/// only, with the reductions evaluation itself uses.
+#[cfg(feature = "std")]
+pub(crate) fn renormalise(
+    ast: &Ast,
+    value: Value,
+    turbine: &crate::turbine::TurbineEngine,
+) -> Value {
+    match value {
+        Value::Neutral(neutral) => renormalise_neutral(ast, neutral, turbine),
+        other => turbine.force(ast, other),
+    }
+}
+
+#[cfg(feature = "std")]
+fn renormalise_neutral(
+    ast: &Ast,
+    neutral: Neutral,
+    turbine: &crate::turbine::TurbineEngine,
+) -> Value {
+    let head = |head: Neutral| renormalise_neutral(ast, head, turbine);
+    match neutral {
+        Neutral::Var(level) => Value::Neutral(Neutral::Var(level)),
+        Neutral::Meta(meta, spine) => turbine.force(ast, Value::Meta(meta, spine)),
+        Neutral::App(plicity, function, argument) => {
+            apply(ast, plicity, head(*function), *argument, Some(turbine))
+        }
+        Neutral::Fst(pair) => first_projection(ast, head(*pair), Some(turbine)),
+        Neutral::Snd(pair) => second_projection(ast, head(*pair), Some(turbine)),
+        Neutral::If(cond, conseq, alt) => match head(*cond) {
+            Value::True => *conseq,
+            Value::False => *alt,
+            other => match stuck_head(other) {
+                Ok(head) => Value::Neutral(Neutral::If(Box::new(head), conseq, alt)),
+                Err(other) => other,
+            },
+        },
+        Neutral::Ind(mot, z, s, target) => {
+            eval_ind(ast, *mot, *z, *s, head(*target), Some(turbine))
+        }
+        Neutral::J(mot, base, target) => eval_j(ast, *mot, *base, head(*target), Some(turbine)),
+    }
+}
+
 fn eval_ind(
     ast: &Ast,
     mot: Value,
@@ -343,7 +456,7 @@ fn eval_ind(
     target: Value,
     turbine: Option<&crate::turbine::TurbineEngine>,
 ) -> Value {
-    match target {
+    match scrutinee(ast, target, turbine) {
         Value::Zero => z,
         Value::Succ(n) => {
             let ih = eval_ind(ast, mot, z, s.clone(), *n.clone(), turbine);
@@ -356,26 +469,30 @@ fn eval_ind(
                 turbine,
             )
         }
-        Value::Neutral(n) => Value::Neutral(Neutral::Ind(
-            Box::new(mot),
-            Box::new(z),
-            Box::new(s),
-            Box::new(n),
-        )),
-        other => other,
+        other => match stuck_head(other) {
+            Ok(head) => Value::Neutral(Neutral::Ind(
+                Box::new(mot),
+                Box::new(z),
+                Box::new(s),
+                Box::new(head),
+            )),
+            Err(other) => other,
+        },
     }
 }
 
 fn eval_j(
-    _ast: &Ast,
+    ast: &Ast,
     mot: Value,
     base: Value,
     target: Value,
-    _turbine: Option<&crate::turbine::TurbineEngine>,
+    turbine: Option<&crate::turbine::TurbineEngine>,
 ) -> Value {
-    match target {
+    match scrutinee(ast, target, turbine) {
         Value::Refl(_) => base,
-        Value::Neutral(n) => Value::Neutral(Neutral::J(Box::new(mot), Box::new(base), Box::new(n))),
-        other => other,
+        other => match stuck_head(other) {
+            Ok(head) => Value::Neutral(Neutral::J(Box::new(mot), Box::new(base), Box::new(head))),
+            Err(other) => other,
+        },
     }
 }
