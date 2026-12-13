@@ -1,0 +1,6 @@
+let advance : fn :^1 (cursor : Nat) -> fn (gap : Bool) -> Nat =
+    fn :^1 cursor -> fn gap ->
+        if gap then
+            ((fn f -> f (f cursor)) : fn (f : fn :^1 (n : Nat) -> Nat) -> Nat)
+            (fn :^1 n -> S(n))
+        else S(cursor);

@@ -4,6 +4,9 @@
 //!
 //! Disable the default `std` feature for the explicit QTT kernel, erasure,
 //! C99 generation and atomic telemetry using `core` and `alloc`.
+//! [`erasure::prepare_certificate`] derives the public signature and C witness.
+//! The hosted `--certify` command runs a Lean translation validator before
+//! publishing a data-only package. The standalone checker needs no Rust runtime.
 //! REPL, metavariable inference and parallel batches require `std`.
 //! See `docs/NO_STD.md` for target and application requirements.
 extern crate alloc;

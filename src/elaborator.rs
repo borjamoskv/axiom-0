@@ -1101,7 +1101,7 @@ impl<'a> Checker<'a> {
                 for (i, slot) in branch_usages.iter_mut().enumerate() {
                     let u_c = conseq_elab.usages.get(i).copied().unwrap_or(Quantity::Zero);
                     let u_a = alt_elab.usages.get(i).copied().unwrap_or(Quantity::Zero);
-                    *slot = if u_c == u_a { u_c } else { Quantity::Omega };
+                    *slot = u_c.branch(u_a);
                 }
 
                 let mut usages = cond_elab.usages;

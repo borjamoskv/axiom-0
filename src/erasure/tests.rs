@@ -7,7 +7,11 @@ use crate::eval::{Value, eval};
 #[cfg(feature = "std")]
 use crate::turbine::TurbineEngine;
 
-fn assert_closed_erasure(source: &str, expected_value: Value, expected_runtime: RuntimeTerm) {
+fn assert_closed_erasure(
+    source: &str,
+    expected_value: Value,
+    expected_runtime: RuntimeTerm,
+) -> RuntimeTerm {
     let tokens = crate::lexer::Lexer::new(source).tokenize_all().unwrap();
     let mut ast = Ast::new();
     let root = crate::parser::Parser::new(&tokens, &mut ast, &[])
@@ -17,6 +21,109 @@ fn assert_closed_erasure(source: &str, expected_value: Value, expected_runtime: 
     assert_eq!(eval(&ast, root, &[], None), expected_value, "{source}");
     let erased = erase_expression(&ast, root).unwrap();
     assert_eq!(eval_runtime(&erased, &[]), expected_runtime, "{source}");
+    erased
+}
+
+fn assert_runtime_projection_resumes(source: &str, argument: RuntimeTerm, expected: RuntimeTerm) {
+    let tokens = crate::lexer::Lexer::new(source).tokenize_all().unwrap();
+    let mut ast = Ast::new();
+    let root = crate::parser::Parser::new(&tokens, &mut ast, &[])
+        .parse_expression()
+        .unwrap();
+    synthesize(&ast, root, &[]).unwrap();
+    let erased = erase_expression(&ast, root).unwrap();
+    let RuntimeTerm::Lam(body) = &erased else {
+        panic!("expected a retained runtime parameter: {erased:?}");
+    };
+
+    // Applying the checked function directly is the control. Evaluating its
+    // open body before supplying the same argument must preserve the result.
+    let applied = RuntimeTerm::App(Box::new(erased.clone()), Box::new(argument.clone()));
+    assert_eq!(eval_runtime(&applied, &[]), expected, "{source}");
+    let suspended = eval_runtime(body, &[]);
+    assert_eq!(eval_runtime(&suspended, &[argument]), expected, "{source}");
+}
+
+#[test]
+fn runtime_stuck_first_projection_resumes() {
+    assert_runtime_projection_resumes(
+        "((fn p -> p.1) : fn (p : sigma (n : Nat) * Nat) -> Nat)",
+        RuntimeTerm::Pair(Box::new(RuntimeTerm::Nat(3)), Box::new(RuntimeTerm::Nat(7))),
+        RuntimeTerm::Nat(3),
+    );
+}
+
+#[test]
+fn runtime_stuck_second_projection_resumes() {
+    assert_runtime_projection_resumes(
+        "((fn p -> p.2) : fn (p : sigma (n : Nat) * Nat) -> Nat)",
+        RuntimeTerm::Pair(Box::new(RuntimeTerm::Nat(3)), Box::new(RuntimeTerm::Nat(7))),
+        RuntimeTerm::Nat(7),
+    );
+}
+
+#[test]
+fn runtime_stuck_nested_projection_resumes() {
+    assert_runtime_projection_resumes(
+        "((fn p -> p.2.1) : fn (p : sigma (n : Nat) * (sigma (m : Nat) * Nat)) -> Nat)",
+        RuntimeTerm::Pair(
+            Box::new(RuntimeTerm::Nat(3)),
+            Box::new(RuntimeTerm::Pair(
+                Box::new(RuntimeTerm::Nat(7)),
+                Box::new(RuntimeTerm::Nat(11)),
+            )),
+        ),
+        RuntimeTerm::Nat(7),
+    );
+}
+
+#[test]
+fn runtime_stuck_projection_of_application_resumes() {
+    assert_runtime_projection_resumes(
+        "((fn f -> (f Z).2) : fn (f : fn (n : Nat) -> (sigma (m : Nat) * Nat)) -> Nat)",
+        RuntimeTerm::Closure(
+            Box::new(RuntimeTerm::Pair(
+                Box::new(RuntimeTerm::Nat(3)),
+                Box::new(RuntimeTerm::Nat(7)),
+            )),
+            Vec::new(),
+        ),
+        RuntimeTerm::Nat(7),
+    );
+}
+
+#[test]
+fn runtime_stuck_projection_of_branch_resumes() {
+    assert_runtime_projection_resumes(
+        "((fn p -> (if p.1 then p.2 else p.2).1) : fn (p : sigma (b : Bool) * (sigma (n : Nat) * Nat)) -> Nat)",
+        RuntimeTerm::Pair(
+            Box::new(RuntimeTerm::Bool(true)),
+            Box::new(RuntimeTerm::Pair(
+                Box::new(RuntimeTerm::Nat(3)),
+                Box::new(RuntimeTerm::Nat(7)),
+            )),
+        ),
+        RuntimeTerm::Nat(3),
+    );
+}
+
+#[test]
+fn runtime_projection_preserves_unboxed_values() {
+    // A Sigma whose other component was erased may contain a scalar or a
+    // function directly. Projections must retain this runtime convention.
+    for value in [
+        RuntimeTerm::Unit,
+        RuntimeTerm::Bool(true),
+        RuntimeTerm::Nat(3),
+        RuntimeTerm::Closure(Box::new(RuntimeTerm::Var(0)), Vec::new()),
+    ] {
+        for projected in [
+            RuntimeTerm::Fst(Box::new(value.clone())),
+            RuntimeTerm::Snd(Box::new(value.clone())),
+        ] {
+            assert_eq!(eval_runtime(&projected, &[]), value);
+        }
+    }
 }
 
 #[test]
@@ -521,4 +628,456 @@ fn reg_p1_5_erasure_unboxes_variable_projection_with_erased_component() {
     assert!(synthesize(&ast, app, &[]).is_ok());
     let erased = erase_expression(&ast, app).unwrap();
     assert_eq!(eval_runtime(&erased, &[]), RuntimeTerm::Nat(1));
+}
+
+// Compile all the scalar selections in a single translation unit.
+fn assert_selection_codegen(cases: &[(RuntimeTerm, u64)]) {
+    let mut code = alloc::string::String::new();
+    let mut checks = alloc::string::String::new();
+    for (i, (term, expected)) in cases.iter().enumerate() {
+        assert_eq!(eval_runtime(term, &[]), RuntimeTerm::Nat(*expected));
+        let name = alloc::format!("select_field_{i}");
+        code.push_str(&try_emit_c_code(term, &name).unwrap());
+        checks.push_str(&alloc::format!(
+            "if ({name}() != {expected}ULL) return {};\n",
+            i + 1
+        ));
+    }
+    code.push_str(&alloc::format!(
+        "int main(void) {{\n{checks}return 0;\n}}\n"
+    ));
+    run_c(&code);
+}
+
+fn run_c(code: &str) {
+    use std::{fs, process::Command};
+
+    let dir = std::env::temp_dir().join(alloc::format!(
+        "axiom-codegen-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let src = dir.join("test.c");
+    let bin = dir.join("test");
+    fs::write(&src, code).unwrap();
+    let status = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
+        .arg("-std=c99")
+        .args(["-Wall", "-Wextra", "-Werror"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&bin)
+        .status()
+        .unwrap();
+    let result = status.success().then(|| Command::new(&bin).status());
+    fs::remove_dir_all(dir).unwrap();
+    assert!(
+        matches!(result, Some(Ok(s)) if s.success()),
+        "{result:?}\n{code}"
+    );
+}
+
+#[test]
+fn conditional_pair_codegen() {
+    use RuntimeTerm::*;
+    let mut cases = Vec::new();
+    for (flag, first, second) in [(true, 3, 7), (false, 11, 13)] {
+        let pair = If {
+            cond: Box::new(Bool(flag)),
+            conseq: Box::new(Pair(Box::new(Nat(3)), Box::new(Nat(7)))),
+            alt: Box::new(Pair(Box::new(Nat(11)), Box::new(Nat(13)))),
+        };
+        cases.push((Fst(Box::new(pair.clone())), first));
+        cases.push((Snd(Box::new(pair)), second));
+    }
+    assert_selection_codegen(&cases);
+}
+
+#[test]
+fn nested_conditional_pair_codegen() {
+    let ty = "sigma (p : sigma (a : Nat) * Nat) * (sigma (b : Nat) * Nat)";
+    let left = "((Z, S(Z)), (S(S(Z)), S(S(S(Z)))))";
+    let right = "((S(S(S(Z))), S(S(Z))), (S(Z), Z))";
+    let mut cases = Vec::new();
+    for (flag, expected) in [("True", [0, 1, 2, 3]), ("False", [3, 2, 1, 0])] {
+        for (path, n) in [".1.1", ".1.2", ".2.1", ".2.2"].into_iter().zip(expected) {
+            let source =
+                alloc::format!("(if {flag} then ({left} : {ty}) else ({right} : {ty})){path}");
+            let tokens = crate::lexer::Lexer::new(&source).tokenize_all().unwrap();
+            let mut ast = Ast::new();
+            let root = crate::parser::Parser::new(&tokens, &mut ast, &[])
+                .parse_expression()
+                .unwrap();
+            assert_eq!(synthesize(&ast, root, &[]).unwrap().ty, Value::NatType);
+            let value = (0..n).fold(Value::Zero, |v, _| Value::Succ(Box::new(v)));
+            assert_eq!(eval(&ast, root, &[], None), value, "{source}");
+            cases.push((erase_expression(&ast, root).unwrap(), n));
+        }
+    }
+    assert_selection_codegen(&cases);
+}
+
+#[test]
+fn nested_selection_requires_a_scalar_in_both_branches() {
+    use RuntimeTerm::*;
+    let pair = || Pair(Box::new(Nat(3)), Box::new(Nat(7)));
+    let wrap = |field| Pair(Box::new(Nat(0)), Box::new(field));
+    for (field, error) in [
+        (Nat(1), "dynamic pair projection"),
+        (
+            Pair(Box::new(pair()), Box::new(Nat(1))),
+            "pair-valued result",
+        ),
+    ] {
+        // Even a statically untaken branch must support the complete path.
+        let term = Fst(Box::new(Snd(Box::new(If {
+            cond: Box::new(Bool(true)),
+            conseq: Box::new(wrap(pair())),
+            alt: Box::new(wrap(field)),
+        }))));
+        assert_eq!(eval_runtime(&term, &[]), Nat(3));
+        assert_eq!(
+            try_emit_c_code(&term, "select_field"),
+            Err(CodegenError::UnsupportedTerm(error))
+        );
+    }
+}
+
+#[test]
+fn direct_scalar_applications_match_both_evaluators() {
+    for (source, expected) in [
+        ("((fn :^1 x -> S(x)) : fn :^1 (x : Nat) -> Nat) S(Z)", 2),
+        (
+            "((fn x -> fn y -> x) : fn (x : Nat) -> fn (y : Nat) -> Nat) S(Z) Z",
+            1,
+        ),
+        (
+            "((fn x -> fn y -> y) : fn (x : Nat) -> fn (y : Nat) -> Nat) S(Z) Z",
+            0,
+        ),
+        (
+            "((fn x -> ((fn y -> if y then S(x) else x) : fn (y : Bool) -> Nat) True) : fn (x : Nat) -> Nat) S(Z)",
+            2,
+        ),
+        (
+            "(((fn x -> (x, S(x))) : fn (x : Nat) -> (sigma (y : Nat) * Nat)) S(Z)).2",
+            2,
+        ),
+    ] {
+        let value = (0..expected).fold(Value::Zero, |v, _| Value::Succ(Box::new(v)));
+        let term = assert_closed_erasure(source, value, RuntimeTerm::Nat(expected));
+        let code = try_emit_c_code(&term, "answer").unwrap();
+        run_c(&alloc::format!(
+            "{code}\nint main(void) {{ return answer() != {expected}ULL; }}"
+        ));
+    }
+}
+
+#[test]
+fn direct_call_arguments_cannot_capture_prior_parameters() {
+    use RuntimeTerm::*;
+    let f = Lam(Box::new(Lam(Box::new(Var(1)))));
+    let partial = App(Box::new(f), Box::new(Nat(4)));
+    assert!(matches!(
+        try_emit_c_code(&partial, "partial"),
+        Err(CodegenError::UnsupportedTerm(_))
+    ));
+    let bad = App(Box::new(partial), Box::new(Var(0)));
+    assert_eq!(
+        try_emit_c_code(&bad, "bad"),
+        Err(CodegenError::UnboundVariable(0))
+    );
+}
+
+#[test]
+fn issuer_derives_contract_from_retained_arguments() {
+    let src = "let step : fn :^0 (ignored : Nat) -> fn :^1 (n : Nat) -> fn (b : Bool) -> Nat =
+        fn :^0 ignored -> fn :^1 n -> fn b -> if b then S(n) else n;";
+    let prepared = prepare_certificate(src, "move_cursor").unwrap();
+    assert_eq!(prepared.signature, "move_cursor 1Nat Bool -> Nat");
+    assert_eq!(
+        prepared.c99,
+        compile_c99_with_witness(src, "move_cursor").unwrap()
+    );
+    let toggle = "let same : fn :^1 (b : Bool) -> Bool = fn :^1 b -> b;";
+    assert_eq!(
+        prepare_certificate(toggle, "flag").unwrap().signature,
+        "flag 1Bool -> Bool"
+    );
+    assert!(matches!(
+        prepare_certificate("Z", "constant"),
+        Err(CompileError::NoLinearInput)
+    ));
+}
+
+#[test]
+fn usage_witness_describes_only_retained_levels_and_preserves_c_bytes() {
+    let src = "let step : fn :^0 (p : Id(Nat, Z, Z)) -> fn :^1 (n : Nat) -> fn (b : Bool) -> Nat =
+        fn :^0 p -> fn :^1 n -> fn b -> if b then S(n) else n;";
+    let normal = compile_c99(src, "step").unwrap();
+    let witnessed = compile_c99_with_witness(src, "step").unwrap();
+    let header = "// AXIOM-0 usage-v1\n//| v1\n//| v0\n//| S\n//| v0\n//| I\n";
+    assert_eq!(witnessed.strip_prefix(header), Some(normal.as_str()));
+    run_c(&alloc::format!(
+        "{witnessed}\nint main(void) {{ return step(2, false) != 2 || step(2, true) != 3; }}"
+    ));
+}
+
+#[test]
+fn usage_witness_rejects_projection_loss_and_invalid_exports() {
+    let src = "let step : fn :^1 (n : Nat) -> Nat =
+        fn :^1 n -> ((n, Z) : sigma :^1 (i : Nat) * Nat).2;";
+    assert!(matches!(
+        compile_c99_with_witness(src, "step"),
+        Err(CompileError::RuntimeUsage { parameter: 0, .. })
+    ));
+    assert!(matches!(
+        compile_c99_with_witness("Z", "uint64_t"),
+        Err(CompileError::Backend(CodegenError::InvalidFunctionName))
+    ));
+    assert!(matches!(
+        compile_c99_with_witness("Z; True", "extra"),
+        Err(CompileError::Parse(_))
+    ));
+}
+
+#[test]
+fn checked_export_accepts_dynamic_audio_block_inputs() {
+    let source = "let advance : fn :^1 (cursor : Nat) -> fn (gap : Bool) -> Nat =
+        fn :^1 cursor -> fn gap -> if gap then S(S(cursor)) else S(cursor);";
+    let code = compile_c99(source, "advance_block").unwrap();
+    run_c(&alloc::format!(
+        "{code}
+        int main(void) {{
+            uint64_t (*step)(uint64_t, bool) = advance_block;
+            for (uint64_t n = 0; n < 4096; ++n) {{
+                if (step(n, false) != n + 1 || step(n, true) != n + 2) return 1;
+            }}
+            return step(UINT64_MAX - 1, true) != UINT64_MAX ||
+                   step(UINT64_MAX, false) != UINT64_MAX;
+        }}"
+    ));
+}
+
+#[test]
+fn checked_export_rejects_lost_or_duplicated_state() {
+    for body in [
+        "Z",
+        "if gap then Z else S(cursor)",
+        "ind(fn n -> Nat, cursor, fn :^0 n -> fn :^1 acc -> S(acc), cursor)",
+    ] {
+        let source = alloc::format!(
+            "let step : fn :^1 (cursor : Nat) -> fn (gap : Bool) -> Nat =\n  fn :^1 cursor -> fn gap -> {body};"
+        );
+        assert!(
+            matches!(
+                compile_c99(&source, "advance_block"),
+                Err(CompileError::Check {
+                    error: crate::elaborator::Error::UsageMismatch {
+                        declared: Quantity::One,
+                        ..
+                    },
+                    location: Some((2, 3)),
+                })
+            ),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn checked_export_reindexes_after_erased_parameters() {
+    let source =
+        "let choose : fn (a : Bool) -> fn :^0 (p : Id(Nat, Z, Z)) -> fn (b : Bool) -> Bool =
+        fn a -> fn :^0 p -> fn b -> if a then b else True;";
+    let code = compile_c99(source, "choose").unwrap();
+    run_c(&alloc::format!(
+        "{code}
+        int main(void) {{
+            bool (*f)(bool, bool) = choose;
+            return !f(false, false) || !f(false, true) || f(true, false) || !f(true, true);
+        }}"
+    ));
+}
+
+#[test]
+fn checked_export_preserves_levels_inside_recursion_and_calls() {
+    let source = "let add : fn (start : Nat) -> fn (count : Nat) -> Nat =
+        fn start -> fn count ->
+            ind(fn n -> Nat, start, fn :^0 i -> fn :^1 acc ->
+                ((fn :^1 x -> S(x)) : fn :^1 (x : Nat) -> Nat) acc, count);";
+    let code = compile_c99(source, "add_steps").unwrap();
+    run_c(&alloc::format!(
+        "{code}
+        int main(void) {{
+            return add_steps(9, 0) != 9 || add_steps(10, 4) != 14 ||
+                   add_steps(UINT64_MAX - 1, 3) != UINT64_MAX;
+        }}"
+    ));
+}
+
+#[test]
+fn checked_export_consumes_the_entire_source_and_requires_a_scalar_abi() {
+    assert!(matches!(
+        compile_c99("Z; True", "extra"),
+        Err(CompileError::Parse(_))
+    ));
+    assert!(matches!(
+        compile_c99("let bad : Nat = True;", "bad"),
+        Err(CompileError::Check { .. })
+    ));
+    for source in [
+        "((Z, Z) : sigma (n : Nat) * Nat)",
+        "(fn f -> f Z) : fn (f : fn (n : Nat) -> Nat) -> Nat",
+    ] {
+        assert!(matches!(
+            compile_c99(source, "bad"),
+            Err(CompileError::Backend(CodegenError::UnsupportedTerm(_)))
+        ));
+    }
+}
+
+#[test]
+fn checked_export_rejects_reserved_c_names() {
+    for name in [
+        "",
+        "3rd",
+        "a-b",
+        "while",
+        "bool",
+        "uint64_t",
+        "UINT64_MAX",
+        "__axiom0_succ",
+        "main",
+    ] {
+        assert!(
+            matches!(
+                compile_c99("Z", name),
+                Err(CompileError::Backend(CodegenError::InvalidFunctionName))
+            ),
+            "{name}"
+        );
+    }
+    assert!(compile_c99("Z", "interval_t").is_ok());
+}
+
+#[test]
+fn checked_exports_can_share_a_translation_unit() {
+    let increment = "((fn x -> S(x)) : fn (x : Nat) -> Nat) Z";
+    let one = compile_c99(increment, "one").unwrap();
+    let two = compile_c99(&alloc::format!("S({increment})"), "two").unwrap();
+    run_c(&alloc::format!(
+        "{one}\n{two}\nint main(void) {{ return one() != 1 || two() != 2; }}"
+    ));
+}
+
+#[test]
+fn export_checks_linear_use_after_projection_and_specialization() {
+    let discard = "((cursor, Z) : sigma :^1 (n : Nat) * Nat).2";
+    for body in [
+        discard,
+        "((Z, cursor) : sigma (n : Nat) * Nat).1",
+        "if gap then ((cursor, Z) : sigma :^1 (n : Nat) * Nat).2 else cursor",
+        "((fn :^1 n -> ((n, Z) : sigma :^1 (i : Nat) * Nat).2) : fn :^1 (n : Nat) -> Nat) cursor",
+        "ind(fn n -> Nat, cursor, fn :^0 i -> fn :^1 acc -> ((Z, acc) : sigma (x : Nat) * Nat).1, S(Z))",
+    ] {
+        let src = alloc::format!(
+            "let step : fn :^1 (cursor : Nat) -> fn (gap : Bool) -> Nat =
+            fn :^1 cursor -> fn gap -> {body};"
+        );
+        assert!(
+            matches!(
+                compile_c99(&src, "advance_block"),
+                Err(CompileError::RuntimeUsage { parameter: 0, .. })
+            ),
+            "{body}"
+        );
+    }
+    let good = "let step : fn :^1 (cursor : Nat) -> Nat =
+        fn :^1 cursor -> ((S(cursor), Z) : sigma :^1 (n : Nat) * Nat).1;";
+    let code = compile_c99(good, "advance_block").unwrap();
+    run_c(&alloc::format!(
+        "{code}\nint main(void) {{ return advance_block(99) != 100; }}"
+    ));
+}
+
+#[test]
+fn export_specializes_higher_order_calls_and_partial_applications() {
+    let twice = "let step : fn :^1 (cursor : Nat) -> Nat = fn :^1 cursor ->
+        ((fn f -> fn :^1 x -> f (f x)) : fn (f : fn :^1 (a : Nat) -> Nat) -> fn :^1 (x : Nat) -> Nat)
+        ((fn :^1 n -> S(n)) : fn :^1 (n : Nat) -> Nat) cursor;";
+    let capture = "let add_flag : fn (flag : Bool) -> fn :^1 (x : Nat) -> Nat =
+        fn flag -> fn :^1 x ->
+            ((fn f -> fn :^1 y -> f y) : fn (f : fn :^1 (n : Nat) -> Nat) -> fn :^1 (y : Nat) -> Nat)
+            (fn :^1 z -> if flag then S(z) else z) x;";
+    let partial =
+        "((fn x -> fn y -> if y then S(x) else x) : fn (x : Nat) -> fn (y : Bool) -> Nat) S(Z)";
+    let code = compile_c99(twice, "twice").unwrap()
+        + &compile_c99(capture, "add_flag").unwrap()
+        + &compile_c99(partial, "partial").unwrap();
+    run_c(&alloc::format!("{code}
+        int main(void) {{
+            for (uint64_t n = 0; n < 128; ++n) {{
+                if (twice(n) != n+2 || add_flag(true, n) != n+1 || add_flag(false, n) != n) return 1;
+            }}
+            return partial(true) != 2 || partial(false) != 1 || twice(UINT64_MAX) != UINT64_MAX;
+        }}"));
+}
+
+#[test]
+fn differential_specialization_under_branches_recursion_and_captures() {
+    // Each program runs before erasure, after erasure, and as compiled C.
+    // The independent arithmetic oracle fixes the expected value at every input.
+    use alloc::{format, string::String};
+    let mut code = String::new();
+    let mut main = String::from("int main(void) {\n");
+    type Case = (&'static str, fn(u64, u64) -> u64);
+    let advance: fn(u64, u64) -> u64 = |n, bit| n + 2 * bit;
+    let programs: [Case; 5] = [
+        (
+            "((fn f -> f (f n)) : fn (f : fn (x : Nat) -> Nat) -> Nat)
+            (fn x -> if flag then S(x) else x)",
+            advance,
+        ),
+        (
+            "((fn f -> f n) : fn (f : fn (x : Nat) -> Nat) -> Nat)
+            (if flag then ((fn x -> S(S(x))) : fn (x : Nat) -> Nat) else (fn x -> x))",
+            advance,
+        ),
+        (
+            "((fn p -> if flag then p.2 else p.1) : fn (p : sigma (a : Nat) * Nat) -> Nat)
+            (n, S(S(n)))",
+            advance,
+        ),
+        (
+            "((fn f -> ind(fn i -> Nat, Z, fn i -> fn acc -> f acc, n))
+            : fn (f : fn (x : Nat) -> Nat) -> Nat) (fn x -> if flag then S(S(x)) else S(x))",
+            |n, bit| n * (1 + bit),
+        ),
+        (
+            "((fn f -> fn n -> f n) : fn (f : fn (x : Nat) -> Nat) -> fn (y : Nat) -> Nat)
+            (fn x -> if flag then S(n) else x) Z",
+            |n, bit| (n + 1) * bit,
+        ),
+    ];
+    for (i, (body, rule)) in programs.iter().enumerate() {
+        let source =
+            format!("((fn n -> fn flag -> {body}) : fn (n : Nat) -> fn (flag : Bool) -> Nat)");
+        let name = format!("case_{i}");
+        code.push_str(&compile_c99(&source, &name).unwrap());
+        for n in 0..8 {
+            let nat = (0..n).fold(String::from("Z"), |v, _| format!("S({v})"));
+            for flag in [false, true] {
+                let expected = rule(n, u64::from(flag));
+                let input = format!("{source} {nat} {}", if flag { "True" } else { "False" });
+                let value = (0..expected).fold(Value::Zero, |v, _| Value::Succ(Box::new(v)));
+                assert_closed_erasure(&input, value, RuntimeTerm::Nat(expected));
+                main.push_str(&format!(
+                    "if ({name}({n}, {flag}) != {expected}) return {};\n",
+                    i + 1
+                ));
+            }
+        }
+    }
+    run_c(&(code + &main + "return 0; }"));
 }

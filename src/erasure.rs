@@ -62,6 +62,26 @@ impl RuntimeTerm {
         matches!(self, Self::Erased)
     }
 
+    /// Whether evaluation is waiting for a variable or a blocked computation.
+    fn is_stuck(&self) -> bool {
+        match self {
+            Self::Var(_)
+            | Self::Succ(_)
+            | Self::App(..)
+            | Self::If { .. }
+            | Self::Fst(_)
+            | Self::Snd(_)
+            | Self::NatRec { .. } => true,
+            Self::Erased
+            | Self::Unit
+            | Self::Bool(_)
+            | Self::Nat(_)
+            | Self::Lam(_)
+            | Self::Closure(..)
+            | Self::Pair(..) => false,
+        }
+    }
+
     /// Size in AST nodes of the erased runtime term.
     pub fn node_count(&self) -> usize {
         match self {
@@ -798,6 +818,9 @@ pub fn eval_runtime(term: &RuntimeTerm, env: &[RuntimeTerm]) -> RuntimeTerm {
             let ep = eval_runtime(p, env);
             match ep {
                 RuntimeTerm::Pair(first, _) => *first,
+                // Keep pending projections, while retaining the identity projection
+                // for concrete values from a Sigma with one erased component.
+                other if other.is_stuck() => RuntimeTerm::Fst(Box::new(other)),
                 other => other,
             }
         }
@@ -806,6 +829,7 @@ pub fn eval_runtime(term: &RuntimeTerm, env: &[RuntimeTerm]) -> RuntimeTerm {
             let ep = eval_runtime(p, env);
             match ep {
                 RuntimeTerm::Pair(_, second) => *second,
+                other if other.is_stuck() => RuntimeTerm::Snd(Box::new(other)),
                 other => other,
             }
         }
@@ -840,7 +864,11 @@ pub fn eval_runtime(term: &RuntimeTerm, env: &[RuntimeTerm]) -> RuntimeTerm {
 }
 
 mod codegen;
+mod compile;
 pub use codegen::{CodegenError, emit_c_code, try_emit_c_code};
+pub use compile::{
+    CertificateInput, CompileError, compile_c99, compile_c99_with_witness, prepare_certificate,
+};
 
 #[cfg(test)]
 mod tests;

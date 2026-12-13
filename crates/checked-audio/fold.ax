@@ -1,0 +1,5 @@
+let repeat_step : fn :^1 (start : Nat) -> fn (count : Nat) -> fn (gap : Bool) -> Nat =
+    fn :^1 start -> fn count -> fn gap ->
+        ind(fn i -> Nat, start, fn :^0 i -> fn :^1 acc ->
+            ((fn :^1 x -> if gap then S(S(x)) else S(x)) : fn :^1 (x : Nat) -> Nat) acc,
+            count);

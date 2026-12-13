@@ -1,0 +1,2 @@
+let duplicate : fn :^1 (cursor : Nat) -> Nat =
+    fn :^1 cursor -> ind(fn i -> Nat, cursor, fn :^0 i -> fn :^1 acc -> S(acc), cursor);

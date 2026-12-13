@@ -1,0 +1,5 @@
+let parity : fn :^1 (initial : Bool) -> fn (count : Nat) -> Bool =
+    fn :^1 initial -> fn count ->
+        ind(fn i -> Bool, initial, fn :^0 i -> fn :^1 bit ->
+            if bit then False else True,
+            count);
