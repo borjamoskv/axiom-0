@@ -1,0 +1,1 @@
+let bad : fn :^1 (cursor : Nat) -> Nat = fn :^1 cursor -> ((cursor, Z) : sigma :^1 (n : Nat) * Nat).2;

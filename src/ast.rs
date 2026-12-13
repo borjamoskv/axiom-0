@@ -12,6 +12,22 @@ pub enum Quantity {
 }
 
 impl Quantity {
+    /// Both possible continuations must agree to preserve an exact count.
+    pub(crate) fn branch(self, alternative: Self) -> Self {
+        if self == alternative {
+            self
+        } else {
+            Self::Omega
+        }
+    }
+
+    /// Usage of one outer variable in a fold with an unknown iteration count.
+    /// An exact base usage survives only if every step preserves its accumulator.
+    pub(crate) fn fold_usage(self, step: Self, accumulator: Self) -> Self {
+        self.times(Self::One.branch(accumulator))
+            .plus(step.times(Self::Omega))
+    }
+
     pub const fn plus(self, rhs: Self) -> Self {
         match (self, rhs) {
             (Self::Zero, q) | (q, Self::Zero) => q,
