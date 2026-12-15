@@ -101,6 +101,15 @@ An `.axp` is a canonical UTF-8 JSON object with sorted keys, compact separators
 and one final LF. Its exact fields are `format` (`axiom-0/c99-linear-v1`),
 `signature`, `source`, `c99` and `delta` (null or three unsigned integers).
 The profile limits input source to 1 MiB and the whole envelope to 16 MiB.
+The independent checker accepts up to 512 public binders, 512 levels of
+source expression nesting and a witness of height 512 (a leaf has height
+one). The producer also counts surrounding syntax in its own AST budget.
+The postfix decoder reads at most 65,536 tokens and retains at most 1,023
+pending operands. Lean reconstructs the C helpers at the 254-parenthesis
+threshold, including the ordered free variables of each expression, before
+checking every output byte. The checker runs Lean synchronously on one worker.
+Both verifier bundles import only the required Lean Init modules to reduce
+the memory needed to load and check the proofs.
 The producer uses the same decoder and verifier as the recipient.
 
 The verifier uses the Lean kernel to check general theorems and evaluates

@@ -28,7 +28,7 @@ def run_checker(checker, items):
     """Run a trusted checker with a batch of (source or None, C file, signature)."""
     if not items:
         raise ValueError("provide at least one C file and signature")
-    args = ["lean", "-j2", "-DwarningAsError=true", "--run", str(checker)]
+    args = ["lean", "-j1", "-DElab.async=false", "-DwarningAsError=true", "--run", str(checker)]
     for source, path, spec in items:
         original = "" if source is None else str(Path(source).resolve())
         args.extend((original, str(Path(path).resolve()), spec))

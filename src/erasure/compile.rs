@@ -136,8 +136,8 @@ pub fn compile_c99(source: &str, fn_name: &str) -> Result<String, CompileError> 
 /// separately to the Lean checker in `crates/axiom-verify/check_export.py`. The
 /// hosted CLI also provides `--certify` for issuing a complete package.
 /// Generating the witness does not run that checker. The independent
-/// usage-v1 checker currently accepts witness trees up to 128 levels,
-/// even though C generation accepts up to 512.
+/// usage-v1 checker accepts witness trees up to 512 levels, counting
+/// each leaf as one level. The source AST has a separate depth budget.
 pub fn compile_c99_with_witness(source: &str, fn_name: &str) -> Result<String, CompileError> {
     export(source, fn_name, true, None)
 }
