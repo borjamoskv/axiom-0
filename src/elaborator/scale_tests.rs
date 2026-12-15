@@ -226,3 +226,117 @@ fn syntax_only_spines_are_bounded_before_checking() {
     assert_eq!(synthesize(&ast, root, &[]).unwrap_err(), error);
     assert_eq!(check(&ast, root, Value::Bool, &[]).unwrap_err(), error);
 }
+
+#[test]
+fn evaluation_uses_heap_frames_for_long_beta_chains() {
+    use crate::ast::Plicity;
+    let mut ast = Ast::new();
+    let x = ast.push(Expr::Var(Level(0))).unwrap();
+    let id = ast
+        .push(Expr::Lambda {
+            plicity: Plicity::Explicit,
+            quantity: Quantity::One,
+            body: x,
+        })
+        .unwrap();
+    let mut arg = ast.push(Expr::True).unwrap();
+    for _ in 0..30_000 {
+        arg = ast
+            .push(Expr::App {
+                plicity: Plicity::Explicit,
+                function: id,
+                argument: arg,
+            })
+            .unwrap();
+    }
+    assert_eq!(eval(&ast, arg, &[], None), Value::True);
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn long_meta_chains_detect_a_back_edge_and_still_reduce() {
+    use crate::turbine::TurbineEngine;
+    let ast = Ast::new();
+    let engine = TurbineEngine::for_ast(&ast);
+    let meta = |id| Value::Meta(id, Vec::new());
+    let first = engine.new_meta();
+    let mut last = first;
+    for _ in 0..20_000 {
+        let next = engine.new_meta();
+        assert!(Checker::unify(&ast, &meta(last), &meta(next), 0, &engine));
+        last = next;
+    }
+    let cycle = Value::Refl(Box::new(meta(first)));
+    assert!(!Checker::unify(&ast, &meta(last), &cycle, 0, &engine));
+    assert!(!engine.is_solved(last));
+    assert!(Checker::unify(&ast, &meta(last), &Value::Zero, 0, &engine));
+    assert_eq!(engine.force(&ast, meta(first)), Value::Zero);
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn delayed_conditionals_resume_without_recursive_head_reduction() {
+    use crate::eval::Neutral;
+    use crate::turbine::TurbineEngine;
+    let ast = Ast::new();
+    let engine = TurbineEngine::for_ast(&ast);
+    let id = engine.new_meta();
+    let mut head = Neutral::Meta(id, Vec::new());
+    for _ in 0..25_000 {
+        head = Neutral::If(
+            Box::new(head),
+            Box::new(Value::False),
+            Box::new(Value::True),
+        );
+    }
+    assert!(engine.solve_meta(id, Value::True));
+    assert_eq!(engine.force(&ast, Value::Neutral(head)), Value::True);
+}
+
+#[test]
+fn conversion_compares_deep_neutral_spines() {
+    use crate::eval::{Neutral, equiv_neu};
+    let ast = Ast::new();
+    let chain = |level| {
+        let mut h = Neutral::Var(Level(level));
+        for _ in 0..25_000 {
+            h = Neutral::Fst(Box::new(h));
+        }
+        h
+    };
+    let a = chain(0);
+    let b = chain(1);
+    let same = equiv_neu(&ast, &a, &a, 2);
+    let distinct = !equiv_neu(&ast, &a, &b, 2);
+    let copied = a.clone();
+    assert!(equiv_neu(&ast, &a, &copied, 2));
+    for h in [a, b, copied] {
+        Value::Neutral(h).discard();
+    }
+    assert!(same && distinct);
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn deep_solution_is_copied_instantiated_and_released_iteratively() {
+    use crate::{eval::Neutral, turbine::TurbineEngine};
+    let ast = Ast::new();
+    let engine = TurbineEngine::for_ast(&ast);
+    let id = engine.new_meta_in_context(1);
+    let var = Value::Neutral(Neutral::Var(Level(0)));
+    let mut value = var.clone();
+    for _ in 0..20_000 {
+        value = Value::Refl(Box::new(value));
+    }
+    let ok = Checker::unify(&ast, &Value::Meta(id, vec![var]), &value, 1, &engine);
+    value.discard();
+    assert!(ok);
+    let mut result = engine.force(&ast, Value::Meta(id, vec![Value::True]));
+    let mut count = 0;
+    while let Value::Refl(next) = result {
+        count += 1;
+        result = *next;
+    }
+    assert_eq!(count, 20_000);
+    assert_eq!(result, Value::True);
+}

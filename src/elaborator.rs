@@ -199,118 +199,63 @@ pub fn check_with_turbine(
 /// is part of the term either way, and skipping an unreadable one would let two
 /// holes be solved in terms of each other with no term at either end.
 #[cfg(feature = "std")]
-struct Occurs<'a> {
-    ast: &'a Ast,
-    turbine: &'a crate::turbine::TurbineEngine,
+fn occurs(
+    ast: &Ast,
+    turbine: &crate::turbine::TurbineEngine,
     target: crate::ast::MetaId,
-    /// Solved metavariables whose solutions are being searched. Meeting one
-    /// again means the committed solutions are already circular.
-    unfolding: Vec<crate::ast::MetaId>,
-    /// Solved metavariables whose solutions do not lead to the target, so a
-    /// solution shared by many occurrences is searched once.
-    clean: std::collections::HashSet<crate::ast::MetaId>,
-}
-
-#[cfg(feature = "std")]
-impl<'a> Occurs<'a> {
-    fn new(
-        ast: &'a Ast,
-        turbine: &'a crate::turbine::TurbineEngine,
-        target: crate::ast::MetaId,
-    ) -> Self {
-        Self {
-            ast,
-            turbine,
-            target,
-            unfolding: Vec::new(),
-            clean: std::collections::HashSet::new(),
+    value: &Value,
+    depth: usize,
+) -> bool {
+    use crate::ast::MetaId;
+    use crate::eval::Neutral;
+    use std::collections::HashSet;
+    enum Task {
+        Scan(Value, usize),
+        Enter(MetaId, usize),
+        Leave(MetaId),
+    }
+    let mut pending = vec![Task::Scan(value.clone(), depth)];
+    let mut active = HashSet::new();
+    let mut clean = HashSet::new();
+    while let Some(task) = pending.pop() {
+        match task {
+            Task::Scan(value, d) => {
+                let found = crate::turbine::Mentions::of(&value);
+                if found.metas.contains(&target) {
+                    value.discard();
+                    return true;
+                }
+                for closure in found.closures {
+                    let var = Value::Neutral(Neutral::Var(Level(d)));
+                    let body = closure.clone().instantiate(ast, var, Some(turbine));
+                    pending.push(Task::Scan(body, d + 1));
+                }
+                pending.extend(found.metas.into_iter().map(|m| Task::Enter(m, d)));
+                value.discard();
+            }
+            Task::Enter(m, d) => {
+                if clean.contains(&m) {
+                    continue;
+                }
+                let Some(solution) = turbine.solution_value(m) else {
+                    continue;
+                };
+                if !active.insert(m) {
+                    return true;
+                }
+                pending.push(Task::Leave(m));
+                pending.push(Task::Scan(
+                    solution,
+                    d.max(turbine.meta_context_len(m).unwrap_or(0)),
+                ));
+            }
+            Task::Leave(m) => {
+                active.remove(&m);
+                clean.insert(m);
+            }
         }
     }
-
-    fn value(&mut self, val: &Value, depth: usize) -> bool {
-        match val {
-            Value::Meta(m, spine) => {
-                *m == self.target
-                    || spine.iter().any(|arg| self.value(arg, depth))
-                    || self.solution(*m, depth)
-            }
-            Value::Succ(n) | Value::SuccRun(_, n) | Value::Refl(n) => self.value(n, depth),
-            Value::IdType(ty, lhs, rhs) => {
-                self.value(ty, depth) || self.value(lhs, depth) || self.value(rhs, depth)
-            }
-            Value::Pair(f, s) => self.value(f, depth) || self.value(s, depth),
-            Value::Sigma(_q, dom, cod) | Value::Pi(_, _q, dom, cod) => {
-                self.value(dom, depth) || self.closure(cod, depth)
-            }
-            Value::Lam(_p, _q, clos) => self.closure(clos, depth),
-            Value::Neutral(neu) => self.neutral(neu, depth),
-            Value::Unit
-            | Value::UnitType
-            | Value::NatType
-            | Value::Zero
-            | Value::Universe(_)
-            | Value::Bool
-            | Value::True
-            | Value::False => false,
-        }
-    }
-
-    fn closure(&mut self, closure: &crate::eval::Closure, depth: usize) -> bool {
-        let var = Value::Neutral(crate::eval::Neutral::Var(Level(depth)));
-        let body = closure
-            .clone()
-            .instantiate(self.ast, var, Some(self.turbine));
-        self.value(&body, depth + 1)
-    }
-
-    /// Searches the committed solution of `m`, if it has one.
-    fn solution(&mut self, m: crate::ast::MetaId, depth: usize) -> bool {
-        if self.clean.contains(&m) {
-            return false;
-        }
-        let Some(solution) = self.turbine.solution_value(m) else {
-            return false;
-        };
-        if self.unfolding.contains(&m) {
-            return true;
-        }
-        // The solution lives in the context `m` was created under: keep fresh
-        // variables above it.
-        let depth = depth.max(self.turbine.meta_context_len(m).unwrap_or(0));
-        self.unfolding.push(m);
-        let found = self.value(&solution, depth);
-        self.unfolding.pop();
-        if !found {
-            self.clean.insert(m);
-        }
-        found
-    }
-
-    fn neutral(&mut self, neu: &crate::eval::Neutral, depth: usize) -> bool {
-        use crate::eval::Neutral;
-        match neu {
-            Neutral::Var(_) => false,
-            Neutral::Meta(m, spine) => {
-                *m == self.target
-                    || spine.iter().any(|arg| self.value(arg, depth))
-                    || self.solution(*m, depth)
-            }
-            Neutral::If(cond, conseq, alt) => {
-                self.neutral(cond, depth) || self.value(conseq, depth) || self.value(alt, depth)
-            }
-            Neutral::Ind(mot, z, s, tgt) => {
-                self.value(mot, depth)
-                    || self.value(z, depth)
-                    || self.value(s, depth)
-                    || self.neutral(tgt, depth)
-            }
-            Neutral::J(mot, base, tgt) => {
-                self.value(mot, depth) || self.value(base, depth) || self.neutral(tgt, depth)
-            }
-            Neutral::App(_plic, func, arg) => self.neutral(func, depth) || self.value(arg, depth),
-            Neutral::Fst(inner) | Neutral::Snd(inner) => self.neutral(inner, depth),
-        }
-    }
+    false
 }
 
 /// What a value is, as far as universe levels are concerned.
@@ -462,16 +407,18 @@ impl<'a> Checker<'a> {
     #[cfg(feature = "std")]
     fn is_plain_type(ty: &Value) -> bool {
         use crate::eval::Neutral;
-        fn stuck_on_variable(neutral: &Neutral) -> bool {
-            match neutral {
-                Neutral::Var(_) => true,
-                Neutral::Meta(..) => false,
-                Neutral::App(_, head, _)
-                | Neutral::Fst(head)
-                | Neutral::Snd(head)
-                | Neutral::If(head, _, _)
-                | Neutral::Ind(_, _, _, head)
-                | Neutral::J(_, _, head) => stuck_on_variable(head),
+        fn stuck_on_variable(mut neutral: &Neutral) -> bool {
+            loop {
+                neutral = match neutral {
+                    Neutral::Var(_) => return true,
+                    Neutral::Meta(..) => return false,
+                    Neutral::App(_, head, _)
+                    | Neutral::Fst(head)
+                    | Neutral::Snd(head)
+                    | Neutral::If(head, _, _)
+                    | Neutral::Ind(_, _, _, head)
+                    | Neutral::J(_, _, head) => head,
+                };
             }
         }
         match ty {
@@ -506,68 +453,105 @@ impl<'a> Checker<'a> {
         turbine: &crate::turbine::TurbineEngine,
     ) -> Sort {
         use crate::eval::Neutral;
-        match crate::eval::renormalise(self.ast, value.clone(), turbine) {
-            Value::Universe(level) => level.checked_add(1).map_or(Sort::Unknown, Sort::Type),
-            Value::NatType | Value::Bool | Value::UnitType => Sort::Type(0),
-            Value::IdType(carrier, _, _) => match self.sort_of(&carrier, context, turbine) {
-                Sort::Type(level) => Sort::Type(level),
-                Sort::Term | Sort::Unknown => Sort::Unknown,
-            },
-            Value::Pi(_, _, domain, codomain) | Value::Sigma(_, domain, codomain) => {
-                let Sort::Type(domain_level) = self.sort_of(&domain, context, turbine) else {
-                    return Sort::Unknown;
-                };
-                let var = Value::Neutral(Neutral::Var(Level(context.len())));
-                let mut extended = context.to_vec();
-                extended.push(*domain);
-                let codomain = codomain.instantiate(self.ast, var, Some(turbine));
-                match self.sort_of(&codomain, &extended, turbine) {
-                    Sort::Type(codomain_level) => Sort::Type(domain_level.max(codomain_level)),
-                    Sort::Term | Sort::Unknown => Sort::Unknown,
-                }
-            }
-            Value::Unit
-            | Value::Zero
-            | Value::Succ(_)
-            | Value::SuccRun(..)
-            | Value::True
-            | Value::False
-            | Value::Lam(..)
-            | Value::Pair(..)
-            | Value::Refl(_) => Sort::Term,
-            // A conditional is whatever both of its branches are; between types
-            // it is a type of the larger branch.
-            Value::Neutral(Neutral::If(_, conseq, alt)) => {
-                match (
-                    self.sort_of(&conseq, context, turbine),
-                    self.sort_of(&alt, context, turbine),
-                ) {
-                    (Sort::Type(conseq_level), Sort::Type(alt_level)) => {
-                        Sort::Type(conseq_level.max(alt_level))
-                    }
-                    (Sort::Term, Sort::Term) => Sort::Term,
-                    _ => Sort::Unknown,
-                }
-            }
-            Value::Neutral(neutral) => match self.neutral_type(&neutral, context, turbine) {
-                Some(ty) => self.sort_of_inhabitant(ty, turbine),
-                None => Sort::Unknown,
-            },
-            // Substitution can turn an abstract type into a universe. Only a
-            // closed universe bound survives an unreadable substitution.
-            Value::Meta(meta, spine) => {
-                let Some(record) = self.metas.iter().find(|r| r.meta == meta) else {
-                    return Sort::Unknown;
-                };
-                if spine.len() != record.context.len() {
-                    return Sort::Unknown;
-                }
-                match crate::eval::renormalise(self.ast, record.expected.clone(), turbine) {
-                    Value::Universe(level) => Sort::Type(level),
-                    _ => Sort::Unknown,
-                }
-            }
+        enum Task {
+            Classify(Value),
+            Carrier,
+            Codomain(Value, crate::eval::Closure),
+            Branch(Value),
+            Join(Sort, bool),
         }
+        let mut context = context.to_vec();
+        let mut work = vec![Task::Classify(value.clone())];
+        let mut result = Sort::Unknown;
+        while let Some(task) = work.pop() {
+            let value = match task {
+                Task::Classify(v) => turbine.force(self.ast, v),
+                Task::Carrier => {
+                    if !matches!(result, Sort::Type(_)) {
+                        return Sort::Unknown;
+                    }
+                    continue;
+                }
+                Task::Codomain(domain, codomain) => {
+                    if !matches!(result, Sort::Type(_)) {
+                        return Sort::Unknown;
+                    }
+                    let var = Value::Neutral(Neutral::Var(Level(context.len())));
+                    context.push(domain);
+                    work.push(Task::Join(result, true));
+                    work.push(Task::Classify(codomain.instantiate(
+                        self.ast,
+                        var,
+                        Some(turbine),
+                    )));
+                    result = Sort::Unknown;
+                    continue;
+                }
+                Task::Branch(alt) => {
+                    work.push(Task::Join(result, false));
+                    work.push(Task::Classify(alt));
+                    result = Sort::Unknown;
+                    continue;
+                }
+                Task::Join(first, binder) => {
+                    if binder {
+                        context.pop();
+                    }
+                    result = match (first, result) {
+                        (Sort::Type(a), Sort::Type(b)) => Sort::Type(a.max(b)),
+                        (Sort::Term, Sort::Term) if !binder => Sort::Term,
+                        _ => return Sort::Unknown,
+                    };
+                    continue;
+                }
+            };
+            result = match value {
+                Value::Universe(level) => level.checked_add(1).map_or(Sort::Unknown, Sort::Type),
+                Value::NatType | Value::Bool | Value::UnitType => Sort::Type(0),
+                Value::IdType(carrier, _, _) => {
+                    work.push(Task::Carrier);
+                    work.push(Task::Classify(*carrier));
+                    continue;
+                }
+                Value::Pi(_, _, domain, codomain) | Value::Sigma(_, domain, codomain) => {
+                    work.push(Task::Codomain((*domain).clone(), codomain));
+                    work.push(Task::Classify(*domain));
+                    continue;
+                }
+                Value::Unit
+                | Value::Zero
+                | Value::Succ(_)
+                | Value::SuccRun(..)
+                | Value::True
+                | Value::False
+                | Value::Lam(..)
+                | Value::Pair(..)
+                | Value::Refl(_) => Sort::Term,
+                Value::Neutral(Neutral::If(_, yes, no)) => {
+                    work.push(Task::Branch(*no));
+                    work.push(Task::Classify(*yes));
+                    continue;
+                }
+                Value::Neutral(n) => match self.neutral_type(&n, &context, turbine) {
+                    Some(ty) => self.sort_of_inhabitant(ty, turbine),
+                    None => Sort::Unknown,
+                },
+                Value::Meta(meta, spine) => {
+                    // A blocked substitution can only retain a closed universe bound.
+                    let Some(record) = self.metas.iter().find(|r| r.meta == meta) else {
+                        return Sort::Unknown;
+                    };
+                    if spine.len() != record.context.len() {
+                        return Sort::Unknown;
+                    }
+                    match turbine.force(self.ast, record.expected.clone()) {
+                        Value::Universe(level) => Sort::Type(level),
+                        _ => Sort::Unknown,
+                    }
+                }
+            };
+        }
+        result
     }
 
     /// Type of a stuck term, read off the types of the context's variables.
@@ -582,66 +566,80 @@ impl<'a> Checker<'a> {
     ) -> Option<Value> {
         use crate::eval::Neutral;
         let explicit = crate::ast::Plicity::Explicit;
-        let stuck_type = |head: &Neutral| {
-            let ty = self.neutral_type(head, context, turbine)?;
-            Some(crate::eval::renormalise(self.ast, ty, turbine))
-        };
-        match neutral {
-            Neutral::Var(level) => context.get(level.0).cloned(),
-            Neutral::App(_, function, argument) => match stuck_type(function)? {
-                Value::Pi(_, _, _, codomain) => {
-                    Some(codomain.instantiate(self.ast, (**argument).clone(), Some(turbine)))
-                }
-                _ => None,
-            },
-            Neutral::Fst(pair) => match stuck_type(pair)? {
-                Value::Sigma(_, domain, _) => Some(*domain),
-                _ => None,
-            },
-            Neutral::Snd(pair) => match stuck_type(pair)? {
-                Value::Sigma(_, _, codomain) => {
-                    let first = Value::Neutral(Neutral::Fst(pair.clone()));
-                    Some(codomain.instantiate(self.ast, first, Some(turbine)))
-                }
-                _ => None,
-            },
-            Neutral::Ind(motive, _, _, target) => Some(crate::eval::apply(
-                self.ast,
-                explicit,
-                (**motive).clone(),
-                Value::Neutral((**target).clone()),
-                Some(turbine),
-            )),
-            Neutral::J(motive, _, target) => match stuck_type(target)? {
-                Value::IdType(_, _, rhs) => {
-                    let at_endpoint = crate::eval::apply(
+        enum Step<'a> {
+            Read(&'a Neutral),
+            Resume(&'a Neutral),
+            Fallback(&'a Neutral),
+        }
+        let mut work = vec![Step::Read(neutral)];
+        let mut result = None;
+        while let Some(step) = work.pop() {
+            result = match step {
+                Step::Read(head) => match head {
+                    Neutral::Var(l) => context.get(l.0).cloned(),
+                    Neutral::Meta(..) => None,
+                    Neutral::Ind(mot, _, _, target) => Some(crate::eval::apply(
                         self.ast,
                         explicit,
-                        (**motive).clone(),
-                        *rhs,
-                        Some(turbine),
-                    );
-                    Some(crate::eval::apply(
-                        self.ast,
-                        explicit,
-                        at_endpoint,
+                        (**mot).clone(),
                         Value::Neutral((**target).clone()),
                         Some(turbine),
-                    ))
+                    )),
+                    Neutral::If(_, yes, no) => {
+                        if let Value::Neutral(n) = &**no {
+                            work.push(Step::Fallback(n));
+                        }
+                        if let Value::Neutral(n) = &**yes {
+                            work.push(Step::Read(n));
+                        }
+                        None
+                    }
+                    Neutral::App(_, inner, _)
+                    | Neutral::Fst(inner)
+                    | Neutral::Snd(inner)
+                    | Neutral::J(_, _, inner) => {
+                        work.push(Step::Resume(head));
+                        work.push(Step::Read(inner));
+                        None
+                    }
+                },
+                Step::Fallback(n) => {
+                    if result.is_none() {
+                        work.push(Step::Read(n));
+                    }
+                    result
                 }
-                _ => None,
-            },
-            // Both branches of a conditional have its type.
-            Neutral::If(_, conseq, alt) => {
-                [conseq, alt]
-                    .into_iter()
-                    .find_map(|branch| match &**branch {
-                        Value::Neutral(branch) => self.neutral_type(branch, context, turbine),
-                        _ => None,
-                    })
-            }
-            Neutral::Meta(..) => None,
+                Step::Resume(head) => match (head, result.map(|ty| turbine.force(self.ast, ty))) {
+                    (Neutral::App(_, _, arg), Some(Value::Pi(_, _, _, c))) => {
+                        Some(c.instantiate(self.ast, (**arg).clone(), Some(turbine)))
+                    }
+                    (Neutral::Fst(_), Some(Value::Sigma(_, dom, _))) => Some(*dom),
+                    (Neutral::Snd(pair), Some(Value::Sigma(_, _, c))) => Some(c.instantiate(
+                        self.ast,
+                        Value::Neutral(Neutral::Fst(pair.clone())),
+                        Some(turbine),
+                    )),
+                    (Neutral::J(mot, _, target), Some(Value::IdType(_, _, rhs))) => {
+                        let at = crate::eval::apply(
+                            self.ast,
+                            explicit,
+                            (**mot).clone(),
+                            *rhs,
+                            Some(turbine),
+                        );
+                        Some(crate::eval::apply(
+                            self.ast,
+                            explicit,
+                            at,
+                            Value::Neutral((**target).clone()),
+                            Some(turbine),
+                        ))
+                    }
+                    _ => None,
+                },
+            };
         }
+        result
     }
 
     /// Unifies under one transaction so concurrent occurs checks cannot commit a cycle.
@@ -687,8 +685,8 @@ impl<'a> Checker<'a> {
             )
         });
         in_creation_context
-            && !Occurs::new(ast, turbine, m).value(val, depth)
-            && turbine.solve_meta_in_transaction(m, val.clone())
+            && !occurs(ast, turbine, m, val, depth)
+            && turbine.solve_meta_in_transaction(m, val.clone(), true)
     }
 
     /// Explicit conversion is available without the hosted metavariable solver.

@@ -263,9 +263,18 @@ struct MetaEntry {
 #[cfg(feature = "std")]
 #[derive(Clone)]
 struct MetaSolution {
+    // Only the unifier has inspected the solution under its creation binders.
+    contextual: bool,
     value: Value,
     /// Context levels the value mentions, ascending. Empty for a closed value.
     free_levels: Vec<usize>,
+}
+
+#[cfg(feature = "std")]
+impl Drop for MetaSolution {
+    fn drop(&mut self) {
+        core::mem::replace(&mut self.value, Value::Unit).discard();
+    }
 }
 
 /// Variable levels and metavariables a value mentions structurally: through
@@ -280,95 +289,60 @@ struct MetaSolution {
 /// `metas` is complete only for a value in which no closure was crossed.
 #[cfg(feature = "std")]
 #[derive(Default)]
-struct Mentions {
+pub(crate) struct Mentions<'a> {
     levels: Vec<usize>,
-    metas: Vec<MetaId>,
-    /// A closure was crossed; its body is opaque to this walk.
-    closures: bool,
+    pub(crate) metas: Vec<MetaId>,
+    pub(crate) closures: Vec<&'a crate::eval::Closure>,
 }
 
 #[cfg(feature = "std")]
-impl Mentions {
-    fn of(value: &Value) -> Self {
-        let mut mentions = Self::default();
-        mentions.value(value);
-        mentions.levels.sort_unstable();
-        mentions.levels.dedup();
-        mentions
-    }
-
-    fn values(&mut self, values: &[Value]) {
-        for value in values {
-            self.value(value);
+impl<'a> Mentions<'a> {
+    pub(crate) fn of(value: &'a Value) -> Self {
+        enum Node<'a> {
+            Val(&'a Value),
+            Head(&'a Neutral),
         }
-    }
-
-    fn value(&mut self, value: &Value) {
-        match value {
-            Value::Unit
-            | Value::UnitType
-            | Value::NatType
-            | Value::Zero
-            | Value::Universe(_)
-            | Value::Bool
-            | Value::True
-            | Value::False => {}
-            Value::Succ(inner) | Value::SuccRun(_, inner) | Value::Refl(inner) => self.value(inner),
-            Value::Pair(first, second) => {
-                self.value(first);
-                self.value(second);
+        use Node::*;
+        let mut found = Self::default();
+        let mut work = vec![Val(value)];
+        while let Some(node) = work.pop() {
+            match node {
+                Val(
+                    Value::Unit
+                    | Value::UnitType
+                    | Value::NatType
+                    | Value::Zero
+                    | Value::Universe(_)
+                    | Value::Bool
+                    | Value::True
+                    | Value::False,
+                ) => {}
+                Val(Value::Succ(n) | Value::SuccRun(_, n) | Value::Refl(n)) => work.push(Val(n)),
+                Val(Value::Pair(a, b)) => work.extend([Val(a), Val(b)]),
+                Val(Value::IdType(t, a, b)) => work.extend([Val(t), Val(a), Val(b)]),
+                Val(v @ (Value::Pi(_, _, _, c) | Value::Sigma(_, _, c) | Value::Lam(_, _, c))) => {
+                    if let Value::Pi(_, _, dom, _) | Value::Sigma(_, dom, _) = v {
+                        work.push(Val(dom));
+                    }
+                    found.closures.push(c);
+                    work.extend(c.env.iter().map(Val));
+                }
+                Val(Value::Neutral(n)) => work.push(Head(n)),
+                Val(Value::Meta(m, args)) | Head(Neutral::Meta(m, args)) => {
+                    found.metas.push(*m);
+                    work.extend(args.iter().map(Val));
+                }
+                Head(Neutral::Var(l)) => found.levels.push(l.0),
+                Head(Neutral::If(h, a, b)) => work.extend([Head(h), Val(a), Val(b)]),
+                Head(Neutral::Ind(m, z, s, h)) => work.extend([Val(m), Val(z), Val(s), Head(h)]),
+                Head(Neutral::J(m, b, h)) => work.extend([Val(m), Val(b), Head(h)]),
+                Head(Neutral::App(_, h, a)) => work.extend([Head(h), Val(a)]),
+                Head(Neutral::Fst(h) | Neutral::Snd(h)) => work.push(Head(h)),
             }
-            Value::IdType(ty, lhs, rhs) => {
-                self.value(ty);
-                self.value(lhs);
-                self.value(rhs);
-            }
-            Value::Pi(_, _, domain, closure) | Value::Sigma(_, domain, closure) => {
-                self.value(domain);
-                self.values(&closure.env);
-                self.closures = true;
-            }
-            Value::Lam(_, _, closure) => {
-                self.values(&closure.env);
-                self.closures = true;
-            }
-            Value::Meta(meta, spine) => {
-                self.metas.push(*meta);
-                self.values(spine);
-            }
-            Value::Neutral(neutral) => self.neutral(neutral),
         }
-    }
-
-    fn neutral(&mut self, neutral: &Neutral) {
-        match neutral {
-            Neutral::Var(level) => self.levels.push(level.0),
-            Neutral::Meta(meta, spine) => {
-                self.metas.push(*meta);
-                self.values(spine);
-            }
-            Neutral::If(cond, conseq, alt) => {
-                self.neutral(cond);
-                self.value(conseq);
-                self.value(alt);
-            }
-            Neutral::Ind(mot, z, s, target) => {
-                self.value(mot);
-                self.value(z);
-                self.value(s);
-                self.neutral(target);
-            }
-            Neutral::J(mot, base, target) => {
-                self.value(mot);
-                self.value(base);
-                self.neutral(target);
-            }
-            Neutral::App(_, function, argument) => {
-                self.neutral(function);
-                self.value(argument);
-            }
-            Neutral::Fst(inner) | Neutral::Snd(inner) => self.neutral(inner),
-        }
+        found.levels.sort_unstable();
+        found.levels.dedup();
+        found
     }
 }
 
@@ -467,7 +441,11 @@ impl TurbineEngine {
     #[cfg(feature = "std")]
     pub fn solve_meta(&self, meta: MetaId, value: Value) -> bool {
         let _transaction = self.unification.lock().unwrap_or_else(|e| e.into_inner());
-        !self.may_reach_meta(&value, meta) && self.solve_meta_in_transaction(meta, value)
+        if self.may_reach_meta(&value, meta) {
+            value.discard();
+            return false;
+        }
+        self.solve_meta_in_transaction(meta, value, false)
     }
 
     /// Whether `meta` exists and has been assigned a solution.
@@ -515,16 +493,21 @@ impl TurbineEngine {
     /// one counts as reaching `target`.
     #[cfg(feature = "std")]
     fn may_reach_meta(&self, value: &Value, target: MetaId) -> bool {
-        let mut pending = vec![value.clone()];
+        let ctx = self.meta_ctx.read().unwrap_or_else(|e| e.into_inner());
+        let mut pending = vec![value];
         let mut visited = HashSet::new();
         while let Some(value) = pending.pop() {
-            let mentions = Mentions::of(&value);
-            if mentions.closures || mentions.metas.contains(&target) {
+            let mentions = Mentions::of(value);
+            if !mentions.closures.is_empty() || mentions.metas.contains(&target) {
                 return true;
             }
             for meta in mentions.metas {
                 if visited.insert(meta) {
-                    pending.extend(self.solution_value(meta));
+                    if let Some(solution) =
+                        ctx.get(meta.0).and_then(|entry| entry.solution.as_ref())
+                    {
+                        pending.push(&solution.value);
+                    }
                 }
             }
         }
@@ -537,7 +520,12 @@ impl TurbineEngine {
     /// a variable bound anywhere else would be a different variable, or none,
     /// wherever the solution is read back.
     #[cfg(feature = "std")]
-    pub(crate) fn solve_meta_in_transaction(&self, meta: MetaId, value: Value) -> bool {
+    pub(crate) fn solve_meta_in_transaction(
+        &self,
+        meta: MetaId,
+        value: Value,
+        contextual: bool,
+    ) -> bool {
         let free_levels = Mentions::of(&value).levels;
         let mut ctx = self.meta_ctx.write().unwrap_or_else(|e| e.into_inner());
         match ctx.get_mut(meta.0) {
@@ -545,10 +533,17 @@ impl TurbineEngine {
                 if entry.solution.is_none()
                     && free_levels.iter().all(|&level| level < entry.ctx_len) =>
             {
-                entry.solution = Some(MetaSolution { value, free_levels });
+                entry.solution = Some(MetaSolution {
+                    value,
+                    free_levels,
+                    contextual,
+                });
                 true
             }
-            _ => false,
+            _ => {
+                value.discard();
+                false
+            }
         }
     }
 
@@ -598,38 +593,30 @@ impl TurbineEngine {
         }
     }
 
-    /// Forces a value, substituting solved metavariables recursively at the head.
-    ///
-    /// A solution is expressed in the context its metavariable was created
-    /// under, and is read back only where the occurrence binds each context
-    /// level the solution mentions to that same level. A closed solution is
-    /// therefore usable anywhere. Any other occurrence stays a metavariable:
-    /// instantiating it would need a substitution this kernel does not perform.
+    /// Resume blocked eliminations and instantiate solver assignments at
+    /// exact-arity occurrences. Raw assignments remain scope-locked.
     #[cfg(feature = "std")]
     pub fn force(&self, ast: &Ast, val: Value) -> Value {
         crate::eval::renormalise(ast, val, self)
     }
 
-    /// Read one solution without holding the context lock during evaluation.
+    /// The boolean indicates whether the caller must substitute the spine.
+    /// No reduction or recursive lookup runs while holding this lock.
     #[cfg(feature = "std")]
-    pub(crate) fn read_solution(&self, ast: &Ast, id: MetaId, spine: &[Value]) -> Option<Value> {
-        let solution = {
-            let ctx = self.meta_ctx.read().unwrap_or_else(|e| e.into_inner());
-            let entry = ctx.get(id.0)?;
-            if entry.ctx_len != spine.len() {
-                return None;
-            }
-            entry.solution.clone()?
-        };
-        let readable = solution.free_levels.iter().all(|&level| {
-            spine.get(level).is_some_and(|entry| {
-                matches!(
-                    self.force(ast, entry.clone()),
-                    Value::Neutral(Neutral::Var(Level(bound))) if bound == level
-                )
-            })
+    pub(crate) fn read_solution(&self, id: MetaId, spine: &[Value]) -> Option<(Value, bool)> {
+        let ctx = self.meta_ctx.read().unwrap_or_else(|e| e.into_inner());
+        let entry = ctx.get(id.0)?;
+        if entry.ctx_len != spine.len() {
+            return None;
+        }
+        let solution = entry.solution.as_ref()?;
+        let changed = solution.free_levels.iter().any(|&level| {
+            !matches!(spine.get(level),Some(Value::Neutral(Neutral::Var(Level(bound)))) if *bound==level)
         });
-        readable.then_some(solution.value)
+        if changed && !solution.contextual {
+            return None;
+        }
+        Some((solution.value.clone(), changed))
     }
 
     /// Number of atomic slots in the turbine.
