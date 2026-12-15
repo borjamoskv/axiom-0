@@ -2,11 +2,13 @@
 """Validate witnessed C against a consumer signature and optional AXIOM-0 source."""
 
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
+run_lean = runpy.run_path(str(HERE / "driver.py"))["run_lean"]
 MODEL = ("Usage.lean", "Check.lean", "Scalar.lean", "Translation.lean", "Source.lean")
 HELP = """Usage:
   python3 check_export.py --source PROGRAM.ax FILE.c 'NAME 1Nat Bool -> Nat'
@@ -32,7 +34,7 @@ def run_checker(checker, items):
     for source, path, spec in items:
         original = "" if source is None else str(Path(source).resolve())
         args.extend((original, str(Path(path).resolve()), spec))
-    return subprocess.run(args, cwd=checker.parent, text=True, capture_output=True, timeout=600)
+    return run_lean(args, checker.parent)
 
 
 def check_batch(items):
@@ -60,7 +62,7 @@ def main(args):
             result = check_batch(list(zip(args[::3], args[1::3], args[2::3])))
         else:
             result = check(zip(args[::2], args[1::2]))
-    except (OSError, subprocess.TimeoutExpired) as error:
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         print(f"Could not run Lean checker: {error}", file=sys.stderr)
         return 2
     sys.stdout.write(result.stdout)

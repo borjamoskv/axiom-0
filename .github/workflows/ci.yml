@@ -35,3 +35,30 @@ jobs:
 
       - name: Validate core and firmware
         run: python3 validate.py
+
+  certificates:
+    name: End-to-end certification (Lean ${{ matrix.lean }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        lean: ["4.36.0", "4.37.0"]
+    env:
+      ELAN_TOOLCHAIN: leanprover/lean4:v${{ matrix.lean }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Lean and the strict proof toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y elan build-essential python3 zstd
+          elan toolchain install leanprover/lean4:v4.36.0
+          if [ "$ELAN_TOOLCHAIN" != leanprover/lean4:v4.36.0 ]; then
+            elan toolchain install "$ELAN_TOOLCHAIN"
+          fi
+          lean --version | grep -F "Lean (version ${{ matrix.lean }},"
+
+      - name: Issue, verify and execute certified C99
+        run: python3 -B crates/axiom-verify/test_packages.py -v

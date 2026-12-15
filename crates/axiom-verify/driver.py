@@ -87,6 +87,54 @@ def publish(path, data):
         os.link(staged, path)
 
 
+PROOF_TOOLCHAIN = "leanprover/lean4:v4.36.0"
+
+
+def run_lean(cmd, cwd):
+    """Keep the original proof transcript authoritative on both toolchains."""
+    env = os.environ.copy()
+    env.pop("LEAN_PATH", None)
+    env.pop("LEAN_SRC_PATH", None)
+
+    def invoke(args):
+        return subprocess.run(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=600)
+
+    version = invoke(["lean", "--version"])
+    if version.returncode or version.stderr:
+        raise ValueError("could not identify the selected Lean toolchain")
+    if not version.stdout.startswith("Lean (version 4.37."):
+        return invoke(cmd)
+
+    # Lean 4.37 implements WellFounded.fixF via choice, including in Init.
+    # Require an independent proof on the same files before the extra run.
+    # 'elan run' without --install uses an already installed toolchain.
+    try:
+        proof = invoke(["elan", "run", PROOF_TOOLCHAIN, *cmd])
+    except FileNotFoundError as error:
+        raise ValueError("Lean 4.37 requires elan and " + PROOF_TOOLCHAIN) from error
+    if proof.stderr or proof.returncode not in (0, 1):
+        raise ValueError(f"strict Lean check failed with {PROOF_TOOLCHAIN}: {proof.stderr.strip()}")
+
+    selected = invoke(cmd)
+    if selected.returncode != proof.returncode or selected.stderr:
+        raise ValueError("Lean 4.37 execution failed or disagreed with the strict check: "
+                         + selected.stderr.strip())
+    # Compare every result, including batch rejections. Only the additional
+    # run may report the known Init dependency. Never rewrite the proof.
+    strict = proof.stdout.splitlines()
+    extra = selected.stdout.splitlines()
+    if len(strict) != len(extra):
+        raise ValueError("incomplete Lean 4.37 transcript")
+    for line, other in zip(strict, extra):
+        if line == other:
+            continue
+        if not (line.startswith("'") and "' depends on axioms: [propext" in line and
+                other == line.replace("[propext", "[propext, Classical.choice", 1)):
+            raise ValueError("Lean 4.37 transcript disagrees with the strict check")
+    return proof
+
+
 def verify_lean(model, obj):
     # Only the verifier's own Lean code is compiled. Snapshot data in a fresh
     # directory so a source change cannot affect the bytes released later.
@@ -99,11 +147,7 @@ def verify_lean(model, obj):
         spec = ["-", "-", "-"] if policy is None else list(map(str, policy))
         cmd = ["lean", "-j1", "-DElab.async=false", "-DwarningAsError=true", "--run", "Trusted.lean",
                obj["signature"], *spec]
-        env = os.environ.copy()
-        env.pop("LEAN_PATH", None)
-        env.pop("LEAN_SRC_PATH", None)
-        run = subprocess.run(cmd, cwd=root, env=env, stdin=subprocess.DEVNULL,
-                             capture_output=True, text=True, timeout=600)
+        run = run_lean(cmd, root)
     expected = "PASS translation usage bytes" + ("" if policy is None else " delta")
     lines = run.stdout.splitlines()
     if run.returncode or run.stderr or not lines or lines[-1] != expected:
