@@ -246,16 +246,23 @@ pub struct Ast {
     expressions: Vec<Node>,
 }
 
-pub(crate) const MAX_TERM_DEPTH: usize = 128;
+/// Resource bound for syntax, checking and extracted trees. Iterative walks
+/// still consume heap space, and owned trees retain recursive destructors.
+/// The C backend enforces its own, smaller recursion budget.
+pub const MAX_TERM_DEPTH: usize = 512;
+
+// Public spans are validated before storage, so this inverted interval
+// represents absence without a separate Option discriminant per node.
+const NO_SPAN: Span = Span { start: 1, end: 0 };
 
 struct Node {
-    // Recursive traversal depth, saturated beyond the supported limit.
+    // Structural height, saturated beyond the supported limit.
     height: u16,
     // Zero denotes a literal Peano numeral, erased to one native integer.
     // Open successors remain unary runtime nodes and count towards depth.
     erasure_height: u16,
     expression: Expr,
-    span: Option<Span>,
+    span: Span,
 }
 
 impl Default for Ast {
@@ -385,7 +392,7 @@ impl Ast {
         self.expressions.push(Node {
             erasure_height,
             expression,
-            span,
+            span: span.unwrap_or(NO_SPAN),
             height,
         });
         Ok(id)
@@ -410,7 +417,8 @@ impl Ast {
     }
 
     pub fn span(&self, id: ExprId) -> Result<Option<Span>, AstError> {
-        self.node(id).map(|node| node.span)
+        let span = self.node(id)?.span;
+        Ok((span != NO_SPAN).then_some(span))
     }
 
     fn node(&self, id: ExprId) -> Result<&Node, AstError> {

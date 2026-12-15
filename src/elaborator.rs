@@ -283,9 +283,42 @@ struct MetaRecord {
     restrictions: Option<Vec<(usize, Quantity)>>,
 }
 
+// AST children always precede their parent. Number bits backwards from
+// the checked root so a small query in a large arena stays small. Keep
+// the first word inline and allocate additional words only on demand.
+#[derive(Default)]
+struct Visited {
+    root: Option<usize>,
+    first: usize,
+    extra: Vec<usize>,
+}
+
+impl Visited {
+    fn insert(&mut self, index: usize) -> bool {
+        let root = *self.root.get_or_insert(index);
+        let Some(offset) = root.checked_sub(index) else {
+            return false;
+        };
+        let bits = usize::BITS as usize;
+        let word = offset / bits;
+        let mask = 1usize << (offset % bits);
+        let slot = if word == 0 {
+            &mut self.first
+        } else {
+            if self.extra.len() < word {
+                self.extra.resize(word, 0);
+            }
+            &mut self.extra[word - 1]
+        };
+        let fresh = *slot & mask == 0;
+        *slot |= mask;
+        fresh
+    }
+}
+
 pub struct Checker<'a> {
     ast: &'a Ast,
-    seen: Vec<bool>,
+    seen: Visited,
     turbine: Option<&'a crate::turbine::TurbineEngine>,
     /// Holes and inserted implicit arguments this elaboration relies on.
     #[cfg(feature = "std")]
@@ -296,7 +329,7 @@ impl<'a> Checker<'a> {
     pub fn new(ast: &'a Ast) -> Self {
         Self {
             ast,
-            seen: vec![false; ast.expression_count()],
+            seen: Visited::default(),
             turbine: None,
             #[cfg(feature = "std")]
             metas: Vec::new(),
@@ -306,7 +339,7 @@ impl<'a> Checker<'a> {
     pub fn with_turbine(ast: &'a Ast, turbine: &'a crate::turbine::TurbineEngine) -> Self {
         Self {
             ast,
-            seen: vec![false; ast.expression_count()],
+            seen: Visited::default(),
             turbine: Some(turbine),
             #[cfg(feature = "std")]
             metas: Vec::new(),

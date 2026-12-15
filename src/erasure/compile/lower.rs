@@ -167,7 +167,13 @@ pub(super) fn specialize(term: &T, quantities: &[Quantity]) -> Result<T, Compile
         .collect();
     let mut lower = Lower { remaining: 65_536 };
     let value = lower
-        .scalar(term, &[], &ops, quantities.len(), 128)
+        .scalar(
+            term,
+            &[],
+            &ops,
+            quantities.len(),
+            super::codegen::MAX_C_DEPTH,
+        )
         .map_err(|error| {
             let reason = match error {
                 Failure::NeedsEliminator => "function or pair escapes scalar specialization",

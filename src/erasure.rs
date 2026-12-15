@@ -84,28 +84,42 @@ impl RuntimeTerm {
 
     /// Size in AST nodes of the erased runtime term.
     pub fn node_count(&self) -> usize {
+        self.count_with_depth_limit(usize::MAX)
+            .unwrap_or(usize::MAX)
+    }
+
+    // The raw C emitter also accepts hand-built trees. Check these iteratively
+    // before entering any of its recursive routines.
+    fn count_with_depth_limit(&self, limit: usize) -> Option<usize> {
         let mut work = crate::stack::Stack::<_, 8>::new();
-        work.push(self);
+        work.push((self, limit));
         let mut count = 0;
-        while let Some(node) = work.pop() {
+        while let Some((node, remaining)) = work.pop() {
+            let next = remaining.checked_sub(1)?;
             count += 1;
             match node {
                 Self::Succ(b)
                 | Self::Lam(b)
                 | Self::Closure(b, _)
                 | Self::Fst(b)
-                | Self::Snd(b) => work.push(b),
-                Self::App(a, b) | Self::Pair(a, b) => work.extend([a.as_ref(), b.as_ref()]),
+                | Self::Snd(b) => work.push((b, next)),
+                Self::App(a, b) | Self::Pair(a, b) => {
+                    work.extend([(a.as_ref(), next), (b.as_ref(), next)])
+                }
                 Self::If { cond, conseq, alt }
                 | Self::NatRec {
                     base: cond,
                     step: conseq,
                     target: alt,
-                } => work.extend([cond.as_ref(), conseq.as_ref(), alt.as_ref()]),
+                } => work.extend([
+                    (cond.as_ref(), next),
+                    (conseq.as_ref(), next),
+                    (alt.as_ref(), next),
+                ]),
                 _ => {}
             }
         }
-        count
+        Some(count)
     }
 }
 
@@ -134,13 +148,13 @@ fn is_type_or_proof_value(val: &crate::eval::Value) -> bool {
 /// Extracts the domain type (`Value`) of a lambda binder if known from an enclosing `Pi` type.
 fn extract_pi_domain_and_codomain(
     ast: &Ast,
-    expected_ty: Option<&crate::eval::Value>,
+    expected_ty: Option<crate::eval::Value>,
     depth: usize,
 ) -> (Option<crate::eval::Value>, Option<crate::eval::Value>) {
     if let Some(crate::eval::Value::Pi(_plic, _q, dom, cod)) = expected_ty {
         let var = crate::eval::Value::Neutral(crate::eval::Neutral::Var(Level(depth)));
-        let cod_val = cod.clone().instantiate(ast, var, None);
-        (Some((**dom).clone()), Some(cod_val))
+        let cod_val = cod.instantiate(ast, var, None);
+        (Some(*dom), Some(cod_val))
     } else {
         (None, None)
     }

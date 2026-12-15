@@ -13,9 +13,10 @@ type Usage = Vec<Quantity>;
 enum Frame {
     Visit(ExprId, Option<Value>),
     Publish(ExprId),
+    PublishLambda(ExprId, crate::turbine::AtomicElabSnapshot),
     Convert(ExprId, Value),
     Normalize(usize),
-    Lambda(ExprId, Quantity, Value, usize),
+    Lambda(ExprId, Quantity, Option<Value>, usize),
     Pair(ExprId, ExprId, Value, usize),
     PairEnd(Value, Usage),
     CheckRefl(ExprId, ExprId, Value, usize),
@@ -118,7 +119,7 @@ impl Checker<'_> {
 
     fn visit_once(&mut self, id: ExprId) -> Result<Expr, Error> {
         let node = self.ast.expr(id)?;
-        if core::mem::replace(&mut self.seen[id.index], true) {
+        if !self.seen.insert(id.index) {
             return Err(Error::SharedExpression(id));
         }
         Ok(node)
@@ -163,7 +164,7 @@ impl Checker<'_> {
             match frame {
                 Visit(expr, expected) => {
                     let term = self.visit_once(expr)?;
-                    if turbine.is_some() {
+                    if turbine.is_some() && !matches!(term, Expr::Lambda { .. }) {
                         work.push(Publish(expr));
                     }
                     if let Some(expected) = expected {
@@ -174,32 +175,49 @@ impl Checker<'_> {
                                 quantity,
                                 body,
                             } => {
-                                let Value::Pi(p, q, dom, c) = &expected else {
+                                let nested = matches!(work.last(), Some(Lambda(..)));
+                                if turbine.is_some() {
+                                    let snapshot = crate::turbine::AtomicElabSnapshot::from_value(
+                                        &expected,
+                                        Quantity::Zero,
+                                    );
+                                    work.push(PublishLambda(expr, snapshot));
+                                }
+                                let Value::Pi(p, q, dom, c) = expected else {
                                     return Err(Error::ExpectedFunction {
                                         expr,
                                         found: format!("{expected:?}"),
                                     });
                                 };
-                                if plicity != *p {
+                                if plicity != p {
                                     return Err(Error::PlicityMismatch {
                                         expr,
-                                        expected: *p,
+                                        expected: p,
                                         found: plicity,
                                     });
                                 }
-                                if quantity != *q {
+                                if quantity != q {
                                     return Err(Error::QuantityMismatch {
                                         expr,
-                                        expected: *q,
+                                        expected: q,
                                         found: quantity,
                                     });
                                 }
+                                // An enclosing lambda consumes only the usage vector.
+                                // Move the inner Pi into its body instead of retaining
+                                // every prefix of the environment. Only publish the
+                                // compact snapshot after the usage check succeeds.
+                                let (domain, closure, saved) = if nested {
+                                    (*dom, c, None)
+                                } else {
+                                    ((*dom).clone(), c.clone(), Some(Value::Pi(p, q, dom, c)))
+                                };
                                 let var = variable(depth);
-                                let body_ty = c.clone().instantiate(ast, var.clone(), turbine);
+                                let body_ty = closure.instantiate(ast, var.clone(), turbine);
                                 env.push(var);
-                                types.push((**dom).clone());
+                                types.push(domain);
                                 work.extend([
-                                    Lambda(expr, quantity, expected, self.mark()),
+                                    Lambda(expr, quantity, saved, self.mark()),
                                     Visit(body, Some(body_ty)),
                                 ]);
                                 continue;
@@ -340,6 +358,11 @@ impl Checker<'_> {
                         }
                     }
                 }
+                PublishLambda(expr, snapshot) => {
+                    if let Some(engine) = turbine {
+                        let _ = engine.publish(expr, snapshot);
+                    }
+                }
                 Publish(expr) => {
                     if let Some(engine) = turbine {
                         let snap = crate::turbine::AtomicElabSnapshot::from_value(
@@ -372,7 +395,9 @@ impl Checker<'_> {
                     let _ = start;
                     permit(expr, q, &result.usages, env.len())?;
                     result.usages.truncate(env.len());
-                    result.ty = ty;
+                    if let Some(ty) = ty {
+                        result.ty = ty;
+                    }
                 }
                 Pair(first, second, ty, start) => {
                     let Value::Sigma(q, _, cod) = &ty else {
