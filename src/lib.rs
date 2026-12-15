@@ -26,4 +26,5 @@ pub mod parser;
 #[cfg(feature = "std")]
 pub mod repl;
 pub mod seqlock;
+mod stack;
 pub mod turbine;
