@@ -59,7 +59,7 @@ Run these commands from this directory using a new temporary directory.
 out=$(mktemp -d)
 cargo run --locked -q --bin micro-axiom-0 -- --emit-c-with-witness advance_block < advance.ax > "$out/advance.c"
 cargo run --locked -q --bin micro-axiom-0 -- --emit-c-with-witness repeat_step < fold.ax > "$out/fold.c"
-ELAN_TOOLCHAIN=leanprover/lean4:v4.36.0 python3 -B check_export.py --source \
+ELAN_TOOLCHAIN=leanprover/lean4:v4.37.0 python3 -B check_export.py --source \
   advance.ax "$out/advance.c" 'advance_block 1Nat Bool -> Nat' \
   fold.ax "$out/fold.c" 'repeat_step 1Nat Nat Bool -> Nat'
 ```
@@ -132,7 +132,7 @@ The tested setup used Rust 1.97.1, Python 3.14, Lean 4.36.0, Apple Clang 21
 on arm64 and Z3 4.16.0. No Python packages are needed.
 
 ```sh
-ELAN_TOOLCHAIN=leanprover/lean4:v4.36.0 python3 -B verify.py
+ELAN_TOOLCHAIN=leanprover/lean4:v4.37.0 python3 -B verify.py
 python3 -B compare.py
 ```
 

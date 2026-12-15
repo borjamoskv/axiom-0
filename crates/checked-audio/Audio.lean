@@ -25,8 +25,6 @@ theorem repeat_correct (x count : Nat) (gap : Bool) (bound : x ≤ limit) :
     | zero => simp [iterate, Nat.min_eq_right bound]
     | succ i ih => rw [iterate, ih]; omega
 
-#print axioms advance_correct
-#print axioms repeat_correct
 
 -- Check the actual Rust exports against the two terms used in the proofs.
 -- The only external data read here are the bytes being compared.

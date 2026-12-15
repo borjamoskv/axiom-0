@@ -170,5 +170,4 @@ theorem guaranteed {i lo hi : Nat} {t : Term} (xs : List Nat) (x : Nat)
     simp [h] at ok
     exact widen (b := ⟨lo, hi⟩) bounds ok.1 ok.2
 
-#print axioms guaranteed
 end Delta

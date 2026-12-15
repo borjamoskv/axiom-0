@@ -308,5 +308,4 @@ theorem source_checked {req : Request} {code : String} {data : ByteArray} {term 
       exact ⟨p, rfl, valid.1.1, validated_translation valid.1.2 valid.2 i required⟩
     · contradiction
 
-#print axioms source_checked
 end Source

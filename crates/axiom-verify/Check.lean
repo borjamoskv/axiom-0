@@ -282,5 +282,4 @@ theorem accepted_linear {req : Request} {file : ByteArray} {term : Term}
   rw [weight_eq] at check
   exact ⟨ok.1, possible _, fun _ run => linear_exact check run⟩
 
-#print axioms accepted_linear
 end ExportCheck

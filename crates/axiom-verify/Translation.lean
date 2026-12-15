@@ -154,7 +154,6 @@ theorem preserves (e : Expr) (t : Term) (hv : Aligned l v xs) (hf : Related g f 
       ((hf.extend [k]).extend [acc]) (by simpa [List.append_assoc, Nat.add_assoc] using ok.1.1.2)
     simpa using step
 
-#print axioms preserves
 
 -- Public binders are distinct. A missing name returns the length, so it
 -- cannot denote a retained level.
@@ -201,5 +200,4 @@ theorem validated_translation {names : List String} {e : Expr} {t : Term}
   · simp [Related]
   · simpa only [len, corresponds] using same
 
-#print axioms validated_translation
 end Translation

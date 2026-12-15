@@ -4,6 +4,8 @@ import Init.Data.String
 import Init.System.IO
 import Init.Omega
 import Init.Tactics
+import Lean.Replay
+import Lean.Elab.Command
 
 -- The resource algebra for one fixed input. A trace records how many
 -- references survive selection, substitution and each iteration of a loop.
@@ -110,6 +112,4 @@ theorem erased_absent {p : Plan} {n : Nat} (ok : Q.zero.permits (analyze p) = tr
   rw [eq] at h
   exact h
 
-#print axioms linear_exact
-#print axioms erased_absent
 end Usage
