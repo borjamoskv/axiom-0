@@ -7,7 +7,7 @@ use alloc::{
 };
 use core::fmt;
 
-const MAX_PARSE_DEPTH: usize = 128;
+use crate::ast::MAX_TERM_DEPTH as MAX_PARSE_DEPTH;
 
 #[derive(Debug, Clone)]
 pub enum ParseError {
@@ -79,6 +79,7 @@ pub struct Parser<'a> {
     ast: &'a mut Ast,
     env: Vec<String>,
     expression_depth: usize,
+    parsing_command: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -89,6 +90,7 @@ impl<'a> Parser<'a> {
             ast,
             env: global_env.to_vec(),
             expression_depth: 0,
+            parsing_command: false,
         }
     }
 
@@ -122,6 +124,13 @@ impl<'a> Parser<'a> {
     }
 
     pub fn parse_command(&mut self) -> Result<Command, ParseError> {
+        self.parsing_command = true;
+        let result = self.parse_command_inner();
+        self.parsing_command = false;
+        result
+    }
+
+    fn parse_command_inner(&mut self) -> Result<Command, ParseError> {
         if let Some(tok) = self.peek() {
             if tok.kind == TokenKind::Module {
                 self.advance();
@@ -183,6 +192,8 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// Parse syntax only. Flat chains may exceed the recursive traversal limit.
+    /// Check the result before evaluation, or use `parse_command` for the REPL.
     pub fn parse_expression(&mut self) -> Result<ExprId, ParseError> {
         if self.expression_depth >= MAX_PARSE_DEPTH {
             return Err(ParseError::NestingLimitExceeded {
@@ -204,9 +215,24 @@ impl<'a> Parser<'a> {
         result
     }
 
+    // Left-associated applications and projections are built in a loop.
+    // Count their actual tree height, including chains inside parentheses.
+    fn check_height(&self, expr: ExprId, span: Option<AstSpan>) -> Result<(), ParseError> {
+        if self.parsing_command && self.ast.height(expr)? > MAX_PARSE_DEPTH {
+            return Err(ParseError::NestingLimitExceeded {
+                limit: MAX_PARSE_DEPTH,
+                span,
+            });
+        }
+        Ok(())
+    }
+
     fn parse_expression_inner(&mut self) -> Result<ExprId, ParseError> {
+        let start = self.peek().map(|t| convert_span(t.span));
         let mut expr = self.parse_atom()?;
+        self.check_height(expr, start)?;
         while let Some(tok) = self.peek() {
+            let span = Some(convert_span(tok.span));
             match tok.kind {
                 TokenKind::Ident
                 | TokenKind::LParen
@@ -273,14 +299,281 @@ impl<'a> Parser<'a> {
                 }
                 _ => break,
             }
+            self.check_height(expr, span)?;
         }
         if let Some(tok) = self.peek() {
             if tok.kind == TokenKind::Colon {
+                let span = Some(convert_span(tok.span));
                 self.advance();
                 let ty = self.parse_expression()?;
                 expr = self.ast.push(Expr::Ann { term: expr, ty })?;
+                self.check_height(expr, span)?;
             }
         }
+        Ok(expr)
+    }
+
+    fn parse_function(&mut self, start_span: LexerSpan) -> Result<ExprId, ParseError> {
+        self.advance();
+        let mut quantity = Quantity::Omega;
+        if let Some(qtok) = self.peek() {
+            match qtok.kind {
+                TokenKind::QuantZero => {
+                    quantity = Quantity::Zero;
+                    self.advance();
+                }
+                TokenKind::QuantOne => {
+                    quantity = Quantity::One;
+                    self.advance();
+                }
+                TokenKind::QuantOmega => {
+                    quantity = Quantity::Omega;
+                    self.advance();
+                }
+                _ => {}
+            }
+        }
+
+        let (is_pi, is_implicit) = if let Some(tok) = self.peek() {
+            let is_brace = tok.kind == TokenKind::LBrace;
+            let is_paren = tok.kind == TokenKind::LParen;
+            if is_brace || is_paren {
+                let is_colon = self.tokens.get(self.cursor + 1).map(|t| t.kind)
+                    == Some(TokenKind::Ident)
+                    && self.tokens.get(self.cursor + 2).map(|t| t.kind) == Some(TokenKind::Colon);
+                (is_colon, is_brace)
+            } else {
+                (false, false)
+            }
+        } else {
+            (false, false)
+        };
+
+        let plicity = if is_implicit {
+            crate::ast::Plicity::Implicit
+        } else {
+            crate::ast::Plicity::Explicit
+        };
+
+        if is_pi {
+            let end_tok = if is_implicit {
+                TokenKind::RBrace
+            } else {
+                TokenKind::RParen
+            };
+            self.advance(); // consume LParen/LBrace
+            let param_tok = self.expect(TokenKind::Ident, "identifier")?;
+            let param_name = param_tok.text;
+            self.expect(TokenKind::Colon, "':'")?;
+            let domain = self.parse_expression()?;
+            self.expect(end_tok, "closing bracket")?;
+
+            self.expect(TokenKind::Arrow, "'->'")?;
+            let codomain = self.parse_under_binder(param_name)?;
+
+            let end_span = self
+                .tokens
+                .get(self.cursor.saturating_sub(1))
+                .map(|t| t.span)
+                .unwrap_or(start_span);
+            let span = make_span(start_span.start, end_span.end);
+            Ok(self.ast.push_spanned_exact(
+                Expr::Pi {
+                    plicity,
+                    quantity,
+                    domain,
+                    codomain,
+                },
+                span,
+            )?)
+        } else {
+            if is_implicit {
+                self.advance();
+            } // consume LBrace
+            let param_tok = self.expect(TokenKind::Ident, "identifier")?;
+            let param_name = param_tok.text;
+            if is_implicit {
+                self.expect(TokenKind::RBrace, "'}'")?;
+            }
+
+            self.expect(TokenKind::Arrow, "'->'")?;
+            let body = self.parse_under_binder(param_name)?;
+            let end_span = self
+                .tokens
+                .get(self.cursor.saturating_sub(1))
+                .map(|t| t.span)
+                .unwrap_or(start_span);
+            let span = make_span(start_span.start, end_span.end);
+            Ok(self.ast.push_spanned_exact(
+                Expr::Lambda {
+                    plicity,
+                    quantity,
+                    body,
+                },
+                span,
+            )?)
+        }
+    }
+
+    fn parse_succ(&mut self, start_span: LexerSpan) -> Result<ExprId, ParseError> {
+        self.advance();
+        self.expect(TokenKind::LParen, "'('")?;
+        let n = self.parse_expression()?;
+        self.expect(TokenKind::RParen, "')'")?;
+        let end_span = self.tokens[self.cursor - 1].span;
+        Ok(self
+            .ast
+            .push_spanned_exact(Expr::Succ(n), make_span(start_span.start, end_span.end))?)
+    }
+
+    fn parse_ind(&mut self, start_span: LexerSpan) -> Result<ExprId, ParseError> {
+        self.advance();
+        self.expect(TokenKind::LParen, "'('")?;
+        let mot = self.parse_expression()?;
+        self.expect(TokenKind::Comma, "','")?;
+        let z = self.parse_expression()?;
+        self.expect(TokenKind::Comma, "','")?;
+        let s = self.parse_expression()?;
+        self.expect(TokenKind::Comma, "','")?;
+        let target = self.parse_expression()?;
+        self.expect(TokenKind::RParen, "')'")?;
+        let end_span = self.tokens[self.cursor - 1].span;
+        Ok(self.ast.push_spanned_exact(
+            Expr::Ind { mot, z, s, target },
+            make_span(start_span.start, end_span.end),
+        )?)
+    }
+
+    fn parse_identity(&mut self, start_span: LexerSpan) -> Result<ExprId, ParseError> {
+        self.advance();
+        self.expect(TokenKind::LParen, "'('")?;
+        let ty = self.parse_expression()?;
+        self.expect(TokenKind::Comma, "','")?;
+        let lhs = self.parse_expression()?;
+        self.expect(TokenKind::Comma, "','")?;
+        let rhs = self.parse_expression()?;
+        self.expect(TokenKind::RParen, "')'")?;
+        let end_span = self.tokens[self.cursor - 1].span;
+        Ok(self.ast.push_spanned_exact(
+            Expr::IdType { ty, lhs, rhs },
+            make_span(start_span.start, end_span.end),
+        )?)
+    }
+
+    fn parse_refl(&mut self, start_span: LexerSpan) -> Result<ExprId, ParseError> {
+        self.advance();
+        self.expect(TokenKind::LParen, "'('")?;
+        let x = self.parse_expression()?;
+        self.expect(TokenKind::RParen, "')'")?;
+        let end_span = self.tokens[self.cursor - 1].span;
+        Ok(self
+            .ast
+            .push_spanned_exact(Expr::Refl(x), make_span(start_span.start, end_span.end))?)
+    }
+
+    fn parse_j(&mut self, start_span: LexerSpan) -> Result<ExprId, ParseError> {
+        self.advance();
+        self.expect(TokenKind::LParen, "'('")?;
+        let mot = self.parse_expression()?;
+        self.expect(TokenKind::Comma, "','")?;
+        let base = self.parse_expression()?;
+        self.expect(TokenKind::Comma, "','")?;
+        let target = self.parse_expression()?;
+        self.expect(TokenKind::RParen, "')'")?;
+        let end_span = self.tokens[self.cursor - 1].span;
+        Ok(self.ast.push_spanned_exact(
+            Expr::J { mot, base, target },
+            make_span(start_span.start, end_span.end),
+        )?)
+    }
+
+    fn parse_sigma(&mut self, start_span: LexerSpan) -> Result<ExprId, ParseError> {
+        self.advance();
+        let mut quantity = Quantity::Omega;
+        if let Some(qtok) = self.peek() {
+            match qtok.kind {
+                TokenKind::QuantZero => {
+                    quantity = Quantity::Zero;
+                    self.advance();
+                }
+                TokenKind::QuantOne => {
+                    quantity = Quantity::One;
+                    self.advance();
+                }
+                TokenKind::QuantOmega => {
+                    quantity = Quantity::Omega;
+                    self.advance();
+                }
+                _ => {}
+            }
+        }
+        self.expect(TokenKind::LParen, "'('")?;
+        let param_tok = self.expect(TokenKind::Ident, "identifier")?;
+        let param_name = param_tok.text;
+        self.expect(TokenKind::Colon, "':'")?;
+        let domain = self.parse_expression()?;
+        self.expect(TokenKind::RParen, "')'")?;
+
+        self.expect(TokenKind::Asterisk, "'*'")?;
+        let codomain = self.parse_under_binder(param_name)?;
+
+        let end_span = self
+            .tokens
+            .get(self.cursor.saturating_sub(1))
+            .map(|t| t.span)
+            .unwrap_or(start_span);
+        let span = make_span(start_span.start, end_span.end);
+        Ok(self.ast.push_spanned_exact(
+            Expr::Sigma {
+                quantity,
+                domain,
+                codomain,
+            },
+            span,
+        )?)
+    }
+
+    fn parse_if(&mut self, start_span: LexerSpan) -> Result<ExprId, ParseError> {
+        self.advance();
+        let cond = self.parse_expression()?;
+        self.expect(TokenKind::Then, "'then'")?;
+        let conseq = self.parse_expression()?;
+        self.expect(TokenKind::Else, "'else'")?;
+        let alt = self.parse_expression()?;
+
+        let end_span = self
+            .tokens
+            .get(self.cursor.saturating_sub(1))
+            .map(|t| t.span)
+            .unwrap_or(start_span);
+        let span = make_span(start_span.start, end_span.end);
+        Ok(self
+            .ast
+            .push_spanned_exact(Expr::If { cond, conseq, alt }, span)?)
+    }
+
+    fn parse_group(&mut self, start_span: LexerSpan) -> Result<ExprId, ParseError> {
+        self.advance();
+        if let Some(next) = self.peek() {
+            if next.kind == TokenKind::RParen {
+                let end_span = next.span;
+                self.advance();
+                let span = make_span(start_span.start, end_span.end);
+                return Ok(self.ast.push_spanned_exact(Expr::Unit, span)?);
+            }
+        }
+        let mut expr = self.parse_expression()?;
+        if let Some(comma) = self.peek() {
+            if comma.kind == TokenKind::Comma {
+                self.advance();
+                let second = self.parse_expression()?;
+                expr = self.ast.push(Expr::Pair {
+                    first: expr,
+                    second,
+                })?;
+            }
+        }
+        self.expect(TokenKind::RParen, "')'")?;
         Ok(expr)
     }
 
@@ -316,109 +609,7 @@ impl<'a> Parser<'a> {
                     .ast
                     .push_spanned_exact(Expr::Hole, convert_span(span))?)
             }
-            TokenKind::Fn => {
-                let start_span = tok.span;
-                self.advance();
-                let mut quantity = Quantity::Omega;
-                if let Some(qtok) = self.peek() {
-                    match qtok.kind {
-                        TokenKind::QuantZero => {
-                            quantity = Quantity::Zero;
-                            self.advance();
-                        }
-                        TokenKind::QuantOne => {
-                            quantity = Quantity::One;
-                            self.advance();
-                        }
-                        TokenKind::QuantOmega => {
-                            quantity = Quantity::Omega;
-                            self.advance();
-                        }
-                        _ => {}
-                    }
-                }
-
-                let (is_pi, is_implicit) = if let Some(tok) = self.peek() {
-                    let is_brace = tok.kind == TokenKind::LBrace;
-                    let is_paren = tok.kind == TokenKind::LParen;
-                    if is_brace || is_paren {
-                        let is_colon = self.tokens.get(self.cursor + 1).map(|t| t.kind)
-                            == Some(TokenKind::Ident)
-                            && self.tokens.get(self.cursor + 2).map(|t| t.kind)
-                                == Some(TokenKind::Colon);
-                        (is_colon, is_brace)
-                    } else {
-                        (false, false)
-                    }
-                } else {
-                    (false, false)
-                };
-
-                let plicity = if is_implicit {
-                    crate::ast::Plicity::Implicit
-                } else {
-                    crate::ast::Plicity::Explicit
-                };
-
-                if is_pi {
-                    let end_tok = if is_implicit {
-                        TokenKind::RBrace
-                    } else {
-                        TokenKind::RParen
-                    };
-                    self.advance(); // consume LParen/LBrace
-                    let param_tok = self.expect(TokenKind::Ident, "identifier")?;
-                    let param_name = param_tok.text;
-                    self.expect(TokenKind::Colon, "':'")?;
-                    let domain = self.parse_expression()?;
-                    self.expect(end_tok, "closing bracket")?;
-
-                    self.expect(TokenKind::Arrow, "'->'")?;
-                    let codomain = self.parse_under_binder(param_name)?;
-
-                    let end_span = self
-                        .tokens
-                        .get(self.cursor.saturating_sub(1))
-                        .map(|t| t.span)
-                        .unwrap_or(start_span);
-                    let span = make_span(start_span.start, end_span.end);
-                    Ok(self.ast.push_spanned_exact(
-                        Expr::Pi {
-                            plicity,
-                            quantity,
-                            domain,
-                            codomain,
-                        },
-                        span,
-                    )?)
-                } else {
-                    if is_implicit {
-                        self.advance();
-                    } // consume LBrace
-                    let param_tok = self.expect(TokenKind::Ident, "identifier")?;
-                    let param_name = param_tok.text;
-                    if is_implicit {
-                        self.expect(TokenKind::RBrace, "'}'")?;
-                    }
-
-                    self.expect(TokenKind::Arrow, "'->'")?;
-                    let body = self.parse_under_binder(param_name)?;
-                    let end_span = self
-                        .tokens
-                        .get(self.cursor.saturating_sub(1))
-                        .map(|t| t.span)
-                        .unwrap_or(start_span);
-                    let span = make_span(start_span.start, end_span.end);
-                    Ok(self.ast.push_spanned_exact(
-                        Expr::Lambda {
-                            plicity,
-                            quantity,
-                            body,
-                        },
-                        span,
-                    )?)
-                }
-            }
+            TokenKind::Fn => self.parse_function(tok.span),
             TokenKind::NatType => {
                 let span = tok.span;
                 self.advance();
@@ -433,143 +624,13 @@ impl<'a> Parser<'a> {
                     .ast
                     .push_spanned_exact(Expr::Zero, convert_span(span))?)
             }
-            TokenKind::Succ => {
-                let start_span = tok.span;
-                self.advance();
-                self.expect(TokenKind::LParen, "'('")?;
-                let n = self.parse_expression()?;
-                self.expect(TokenKind::RParen, "')'")?;
-                let end_span = self.tokens[self.cursor - 1].span;
-                Ok(self
-                    .ast
-                    .push_spanned_exact(Expr::Succ(n), make_span(start_span.start, end_span.end))?)
-            }
-            TokenKind::Ind => {
-                let start_span = tok.span;
-                self.advance();
-                self.expect(TokenKind::LParen, "'('")?;
-                let mot = self.parse_expression()?;
-                self.expect(TokenKind::Comma, "','")?;
-                let z = self.parse_expression()?;
-                self.expect(TokenKind::Comma, "','")?;
-                let s = self.parse_expression()?;
-                self.expect(TokenKind::Comma, "','")?;
-                let target = self.parse_expression()?;
-                self.expect(TokenKind::RParen, "')'")?;
-                let end_span = self.tokens[self.cursor - 1].span;
-                Ok(self.ast.push_spanned_exact(
-                    Expr::Ind { mot, z, s, target },
-                    make_span(start_span.start, end_span.end),
-                )?)
-            }
-            TokenKind::IdType => {
-                let start_span = tok.span;
-                self.advance();
-                self.expect(TokenKind::LParen, "'('")?;
-                let ty = self.parse_expression()?;
-                self.expect(TokenKind::Comma, "','")?;
-                let lhs = self.parse_expression()?;
-                self.expect(TokenKind::Comma, "','")?;
-                let rhs = self.parse_expression()?;
-                self.expect(TokenKind::RParen, "')'")?;
-                let end_span = self.tokens[self.cursor - 1].span;
-                Ok(self.ast.push_spanned_exact(
-                    Expr::IdType { ty, lhs, rhs },
-                    make_span(start_span.start, end_span.end),
-                )?)
-            }
-            TokenKind::Refl => {
-                let start_span = tok.span;
-                self.advance();
-                self.expect(TokenKind::LParen, "'('")?;
-                let x = self.parse_expression()?;
-                self.expect(TokenKind::RParen, "')'")?;
-                let end_span = self.tokens[self.cursor - 1].span;
-                Ok(self
-                    .ast
-                    .push_spanned_exact(Expr::Refl(x), make_span(start_span.start, end_span.end))?)
-            }
-            TokenKind::J => {
-                let start_span = tok.span;
-                self.advance();
-                self.expect(TokenKind::LParen, "'('")?;
-                let mot = self.parse_expression()?;
-                self.expect(TokenKind::Comma, "','")?;
-                let base = self.parse_expression()?;
-                self.expect(TokenKind::Comma, "','")?;
-                let target = self.parse_expression()?;
-                self.expect(TokenKind::RParen, "')'")?;
-                let end_span = self.tokens[self.cursor - 1].span;
-                Ok(self.ast.push_spanned_exact(
-                    Expr::J { mot, base, target },
-                    make_span(start_span.start, end_span.end),
-                )?)
-            }
-            TokenKind::Sigma => {
-                let start_span = tok.span;
-                self.advance();
-                let mut quantity = Quantity::Omega;
-                if let Some(qtok) = self.peek() {
-                    match qtok.kind {
-                        TokenKind::QuantZero => {
-                            quantity = Quantity::Zero;
-                            self.advance();
-                        }
-                        TokenKind::QuantOne => {
-                            quantity = Quantity::One;
-                            self.advance();
-                        }
-                        TokenKind::QuantOmega => {
-                            quantity = Quantity::Omega;
-                            self.advance();
-                        }
-                        _ => {}
-                    }
-                }
-                self.expect(TokenKind::LParen, "'('")?;
-                let param_tok = self.expect(TokenKind::Ident, "identifier")?;
-                let param_name = param_tok.text;
-                self.expect(TokenKind::Colon, "':'")?;
-                let domain = self.parse_expression()?;
-                self.expect(TokenKind::RParen, "')'")?;
-
-                self.expect(TokenKind::Asterisk, "'*'")?;
-                let codomain = self.parse_under_binder(param_name)?;
-
-                let end_span = self
-                    .tokens
-                    .get(self.cursor.saturating_sub(1))
-                    .map(|t| t.span)
-                    .unwrap_or(start_span);
-                let span = make_span(start_span.start, end_span.end);
-                Ok(self.ast.push_spanned_exact(
-                    Expr::Sigma {
-                        quantity,
-                        domain,
-                        codomain,
-                    },
-                    span,
-                )?)
-            }
-            TokenKind::If => {
-                let start_span = tok.span;
-                self.advance();
-                let cond = self.parse_expression()?;
-                self.expect(TokenKind::Then, "'then'")?;
-                let conseq = self.parse_expression()?;
-                self.expect(TokenKind::Else, "'else'")?;
-                let alt = self.parse_expression()?;
-
-                let end_span = self
-                    .tokens
-                    .get(self.cursor.saturating_sub(1))
-                    .map(|t| t.span)
-                    .unwrap_or(start_span);
-                let span = make_span(start_span.start, end_span.end);
-                Ok(self
-                    .ast
-                    .push_spanned_exact(Expr::If { cond, conseq, alt }, span)?)
-            }
+            TokenKind::Succ => self.parse_succ(tok.span),
+            TokenKind::Ind => self.parse_ind(tok.span),
+            TokenKind::IdType => self.parse_identity(tok.span),
+            TokenKind::Refl => self.parse_refl(tok.span),
+            TokenKind::J => self.parse_j(tok.span),
+            TokenKind::Sigma => self.parse_sigma(tok.span),
+            TokenKind::If => self.parse_if(tok.span),
             TokenKind::Ident => {
                 let name = tok.text;
                 let span = convert_span(tok.span);
@@ -592,31 +653,7 @@ impl<'a> Parser<'a> {
                 };
                 Ok(self.ast.push_spanned_exact(expr, span)?)
             }
-            TokenKind::LParen => {
-                let start_span = tok.span;
-                self.advance();
-                if let Some(next) = self.peek() {
-                    if next.kind == TokenKind::RParen {
-                        let end_span = next.span;
-                        self.advance();
-                        let span = make_span(start_span.start, end_span.end);
-                        return Ok(self.ast.push_spanned_exact(Expr::Unit, span)?);
-                    }
-                }
-                let mut expr = self.parse_expression()?;
-                if let Some(comma) = self.peek() {
-                    if comma.kind == TokenKind::Comma {
-                        self.advance();
-                        let second = self.parse_expression()?;
-                        expr = self.ast.push(Expr::Pair {
-                            first: expr,
-                            second,
-                        })?;
-                    }
-                }
-                self.expect(TokenKind::RParen, "')'")?;
-                Ok(expr)
-            }
+            TokenKind::LParen => self.parse_group(tok.span),
             _ => Err(ParseError::UnexpectedToken {
                 expected: "expression",
                 found: Some(tok.kind),

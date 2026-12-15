@@ -313,7 +313,7 @@ impl Mentions {
             | Value::Bool
             | Value::True
             | Value::False => {}
-            Value::Succ(inner) | Value::Refl(inner) => self.value(inner),
+            Value::Succ(inner) | Value::SuccRun(_, inner) | Value::Refl(inner) => self.value(inner),
             Value::Pair(first, second) => {
                 self.value(first);
                 self.value(second);

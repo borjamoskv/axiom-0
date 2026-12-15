@@ -14,11 +14,19 @@ mod eliminator_tests;
 #[cfg(all(test, feature = "std"))]
 mod meta_tests;
 #[cfg(test)]
+mod scale_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(feature = "std")]
+mod unify;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     SharedExpression(ExprId),
+    NestingLimitExceeded {
+        expr: ExprId,
+        limit: usize,
+    },
     /// A hole appeared where its type would have to be inferred. Holes are
     /// accepted only in checking position, where the expected type is known.
     CannotInferHole(ExprId),
@@ -99,6 +107,7 @@ pub fn synthesize_in_env(
     types: &[Value],
 ) -> Result<Elaboration, Error> {
     validate_context(env, types)?;
+    validate_depth(ast, root)?;
     let mut checker = Checker::new(ast);
     checker.synth(root, types.len(), env, types)
 }
@@ -123,8 +132,17 @@ pub fn check_in_env(
     types: &[Value],
 ) -> Result<Elaboration, Error> {
     validate_context(env, types)?;
+    validate_depth(ast, root)?;
     let mut checker = Checker::new(ast);
     checker.check(root, expected, types.len(), env, types)
+}
+
+fn validate_depth(ast: &Ast, expr: ExprId) -> Result<(), Error> {
+    let limit = crate::ast::MAX_TERM_DEPTH;
+    if ast.height(expr)? > limit {
+        return Err(Error::NestingLimitExceeded { expr, limit });
+    }
+    Ok(())
 }
 
 fn neutral_environment(depth: usize) -> Vec<Value> {
@@ -150,6 +168,7 @@ pub fn synthesize_with_turbine(
     turbine: &crate::turbine::TurbineEngine,
 ) -> Result<Elaboration, Error> {
     let env = neutral_environment(types.len());
+    validate_depth(ast, root)?;
     let mut checker = Checker::with_turbine(ast, turbine);
     let elaboration = checker.synth(root, types.len(), &env, types)?;
     checker.require_solved_metas()?;
@@ -164,6 +183,7 @@ pub fn check_with_turbine(
     turbine: &crate::turbine::TurbineEngine,
 ) -> Result<Elaboration, Error> {
     let env = neutral_environment(types.len());
+    validate_depth(ast, root)?;
     let mut checker = Checker::with_turbine(ast, turbine);
     let elaboration = checker.check(root, expected, types.len(), &env, types)?;
     checker.require_solved_metas()?;
@@ -214,7 +234,7 @@ impl<'a> Occurs<'a> {
                     || spine.iter().any(|arg| self.value(arg, depth))
                     || self.solution(*m, depth)
             }
-            Value::Succ(n) | Value::Refl(n) => self.value(n, depth),
+            Value::Succ(n) | Value::SuccRun(_, n) | Value::Refl(n) => self.value(n, depth),
             Value::IdType(ty, lhs, rhs) => {
                 self.value(ty, depth) || self.value(lhs, depth) || self.value(rhs, depth)
             }
@@ -475,6 +495,7 @@ impl<'a> Checker<'a> {
             Value::Unit
             | Value::Zero
             | Value::Succ(_)
+            | Value::SuccRun(..)
             | Value::True
             | Value::False
             | Value::Lam(..)
@@ -602,114 +623,7 @@ impl<'a> Checker<'a> {
             .unification
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        Self::unify_in_transaction(ast, a, b, depth, turbine)
-    }
-
-    #[cfg(feature = "std")]
-    fn unify_in_transaction(
-        ast: &Ast,
-        a: &Value,
-        b: &Value,
-        depth: usize,
-        turbine: &crate::turbine::TurbineEngine,
-    ) -> bool {
-        let a = turbine.force(ast, a.clone());
-        let b = turbine.force(ast, b.clone());
-
-        match (a.clone(), b.clone()) {
-            (Value::Meta(m1, sp1), Value::Meta(m2, sp2)) if m1 == m2 && sp1.len() == sp2.len() => {
-                sp1.iter()
-                    .zip(sp2.iter())
-                    .all(|(x, y)| Self::unify_in_transaction(ast, x, y, depth, turbine))
-            }
-            (Value::Meta(m, sp), val) | (val, Value::Meta(m, sp)) => {
-                if Self::assign_meta(ast, m, &sp, &val, depth, turbine) {
-                    return true;
-                }
-                // Two distinct metavariables: the other orientation may be assignable.
-                match val {
-                    Value::Meta(other, other_sp) => Self::assign_meta(
-                        ast,
-                        other,
-                        &other_sp,
-                        &Value::Meta(m, sp),
-                        depth,
-                        turbine,
-                    ),
-                    _ => false,
-                }
-            }
-            (Value::Unit, Value::Unit) => true,
-            (Value::UnitType, Value::UnitType) => true,
-            (Value::NatType, Value::NatType) => true,
-            (Value::Zero, Value::Zero) => true,
-            (Value::Succ(n1), Value::Succ(n2)) => {
-                Self::unify_in_transaction(ast, &n1, &n2, depth, turbine)
-            }
-            (Value::IdType(t1, l1, r1), Value::IdType(t2, l2, r2)) => {
-                Self::unify_in_transaction(ast, &t1, &t2, depth, turbine)
-                    && Self::unify_in_transaction(ast, &l1, &l2, depth, turbine)
-                    && Self::unify_in_transaction(ast, &r1, &r2, depth, turbine)
-            }
-            (Value::Refl(x1), Value::Refl(x2)) => {
-                Self::unify_in_transaction(ast, &x1, &x2, depth, turbine)
-            }
-            (Value::Bool, Value::Bool) => true,
-            (Value::True, Value::True) => true,
-            (Value::False, Value::False) => true,
-            (Value::Pair(f1, s1), Value::Pair(f2, s2)) => {
-                Self::unify_in_transaction(ast, &f1, &f2, depth, turbine)
-                    && Self::unify_in_transaction(ast, &s1, &s2, depth, turbine)
-            }
-            (Value::Sigma(q1, d1, c1), Value::Sigma(q2, d2, c2)) => {
-                q1 == q2 && Self::unify_in_transaction(ast, &d1, &d2, depth, turbine) && {
-                    let var = Value::Neutral(crate::eval::Neutral::Var(Level(depth)));
-                    let v1 = c1.instantiate(ast, var.clone(), Some(turbine));
-                    let v2 = c2.instantiate(ast, var, Some(turbine));
-                    Self::unify_in_transaction(ast, &v1, &v2, depth + 1, turbine)
-                }
-            }
-            (Value::Pi(p1, q1, d1, c1), Value::Pi(p2, q2, d2, c2)) => {
-                p1 == p2
-                    && q1 == q2
-                    && Self::unify_in_transaction(ast, &d1, &d2, depth, turbine)
-                    && {
-                        let var = Value::Neutral(crate::eval::Neutral::Var(Level(depth)));
-                        let v1 = c1.instantiate(ast, var.clone(), Some(turbine));
-                        let v2 = c2.instantiate(ast, var, Some(turbine));
-                        Self::unify_in_transaction(ast, &v1, &v2, depth + 1, turbine)
-                    }
-            }
-            (Value::Lam(p1, q1, c1), Value::Lam(p2, q2, c2)) => {
-                p1 == p2 && q1 == q2 && {
-                    let var = Value::Neutral(crate::eval::Neutral::Var(Level(depth)));
-                    let v1 = c1.instantiate(ast, var.clone(), Some(turbine));
-                    let v2 = c2.instantiate(ast, var, Some(turbine));
-                    Self::unify_in_transaction(ast, &v1, &v2, depth + 1, turbine)
-                }
-            }
-            (Value::Lam(p, _q, c), Value::Neutral(n)) => {
-                let var = Value::Neutral(crate::eval::Neutral::Var(Level(depth)));
-                let v1 = c.instantiate(ast, var.clone(), Some(turbine));
-                let v2 = Value::Neutral(crate::eval::Neutral::App(p, Box::new(n), Box::new(var)));
-                Self::unify_in_transaction(ast, &v1, &v2, depth + 1, turbine)
-            }
-            (Value::Neutral(n), Value::Lam(p, _q, c)) => {
-                let var = Value::Neutral(crate::eval::Neutral::Var(Level(depth)));
-                let v1 = Value::Neutral(crate::eval::Neutral::App(
-                    p,
-                    Box::new(n),
-                    Box::new(var.clone()),
-                ));
-                let v2 = c.instantiate(ast, var, Some(turbine));
-                Self::unify_in_transaction(ast, &v1, &v2, depth + 1, turbine)
-            }
-            (Value::Universe(u1), Value::Universe(u2)) => u1 == u2,
-            (Value::Neutral(n1), Value::Neutral(n2)) => {
-                Self::unify_neutral(ast, &n1, &n2, depth, turbine)
-            }
-            _ => false,
-        }
+        unify::compare(ast, a, b, depth, turbine)
     }
 
     /// Assigns `val` to the metavariable `m` occurring with spine `sp`.
@@ -743,46 +657,6 @@ impl<'a> Checker<'a> {
             && turbine.solve_meta_in_transaction(m, val.clone())
     }
 
-    /// Structural unification of stuck terms. Unlike `equiv_neu`, every
-    /// component goes through the solver: closures are instantiated with the
-    /// turbine, so the holes and implicit arguments inside them keep their
-    /// identity and their solutions.
-    #[cfg(feature = "std")]
-    fn unify_neutral(
-        ast: &Ast,
-        n1: &crate::eval::Neutral,
-        n2: &crate::eval::Neutral,
-        depth: usize,
-        turbine: &crate::turbine::TurbineEngine,
-    ) -> bool {
-        use crate::eval::Neutral;
-        let unify = |a: &Value, b: &Value| Self::unify_in_transaction(ast, a, b, depth, turbine);
-        let unify_head = |a: &Neutral, b: &Neutral| Self::unify_neutral(ast, a, b, depth, turbine);
-        match (n1, n2) {
-            (Neutral::Var(l1), Neutral::Var(l2)) => l1 == l2,
-            (Neutral::Meta(m1, sp1), Neutral::Meta(m2, sp2)) => {
-                m1 == m2
-                    && sp1.len() == sp2.len()
-                    && sp1.iter().zip(sp2.iter()).all(|(a, b)| unify(a, b))
-            }
-            (Neutral::If(c1, t1, e1), Neutral::If(c2, t2, e2)) => {
-                unify_head(c1, c2) && unify(t1, t2) && unify(e1, e2)
-            }
-            (Neutral::App(p1, f1, a1), Neutral::App(p2, f2, a2)) => {
-                p1 == p2 && unify_head(f1, f2) && unify(a1, a2)
-            }
-            (Neutral::Fst(inner1), Neutral::Fst(inner2))
-            | (Neutral::Snd(inner1), Neutral::Snd(inner2)) => unify_head(inner1, inner2),
-            (Neutral::Ind(m1, z1, s1, t1), Neutral::Ind(m2, z2, s2, t2)) => {
-                unify(m1, m2) && unify(z1, z2) && unify(s1, s2) && unify_head(t1, t2)
-            }
-            (Neutral::J(m1, b1, t1), Neutral::J(m2, b2, t2)) => {
-                unify(m1, m2) && unify(b1, b2) && unify_head(t1, t2)
-            }
-            _ => false,
-        }
-    }
-
     /// Explicit conversion is available without the hosted metavariable solver.
     fn convert(&self, a: &Value, b: &Value, depth: usize) -> bool {
         #[cfg(feature = "std")]
@@ -811,104 +685,11 @@ impl<'a> Checker<'a> {
             body,
         } = term
         {
-            if let Value::Pi(plic, decl_q, dom, cod_closure) = expected {
-                if plicity != plic {
-                    return Err(Error::PlicityMismatch {
-                        expr,
-                        expected: plic,
-                        found: plicity,
-                    });
-                }
-                if quantity != decl_q {
-                    return Err(Error::QuantityMismatch {
-                        expr,
-                        expected: decl_q,
-                        found: quantity,
-                    });
-                }
-                let var = Value::Neutral(crate::eval::Neutral::Var(Level(depth)));
-                let mut new_env = env.to_vec();
-                new_env.push(var.clone());
-
-                let expected_body_ty = cod_closure.clone().instantiate(self.ast, var, self.turbine);
-                let mut new_types = types.to_vec();
-                new_types.push((*dom).clone());
-
-                let mut body_elab =
-                    self.check(body, expected_body_ty, depth + 1, &new_env, &new_types)?;
-
-                let observed = if body_elab.usages.len() > depth {
-                    body_elab.usages[depth]
-                } else {
-                    Quantity::Zero
-                };
-                if !decl_q.permits(observed) {
-                    return Err(Error::UsageMismatch {
-                        expr,
-                        declared: decl_q,
-                        observed,
-                    });
-                }
-
-                // Truncate the usage of the variable we just bound
-                if body_elab.usages.len() > depth {
-                    body_elab.usages.truncate(depth);
-                }
-
-                let out_ty = Value::Pi(plic, decl_q, dom, cod_closure);
-                if let Some(turbine) = self.turbine {
-                    let snap =
-                        crate::turbine::AtomicElabSnapshot::from_value(&out_ty, Quantity::Zero);
-                    let _ = turbine.publish(expr, snap);
-                }
-                return Ok(Elaboration {
-                    ty: out_ty,
-                    usages: body_elab.usages,
-                });
-            } else {
-                return Err(Error::ExpectedFunction {
-                    expr,
-                    found: format!("{:?}", expected),
-                });
-            }
+            return self.check_lambda(expr, (plicity, quantity, body), expected, depth, env, types);
         }
 
         if let Expr::Pair { first, second } = term {
-            if let Value::Sigma(decl_q, dom, cod_closure) = expected.clone() {
-                let mut first_elab = self.check(first, (*dom).clone(), depth, env, types)?;
-                for u in first_elab.usages.iter_mut() {
-                    *u = u.times(decl_q);
-                }
-                let first_val = eval(self.ast, first, env, self.turbine);
-                let expected_second =
-                    cod_closure
-                        .clone()
-                        .instantiate(self.ast, first_val, self.turbine);
-                let second_elab = self.check(second, expected_second, depth, env, types)?;
-
-                let max_len = first_elab.usages.len().max(second_elab.usages.len());
-                first_elab.usages.resize(max_len, Quantity::Zero);
-                for (i, u) in second_elab.usages.into_iter().enumerate() {
-                    first_elab.usages[i] = first_elab.usages[i].plus(u);
-                }
-
-                let out_ty = Value::Sigma(decl_q, dom, cod_closure);
-                if let Some(turbine) = self.turbine {
-                    let snap =
-                        crate::turbine::AtomicElabSnapshot::from_value(&out_ty, Quantity::Zero);
-                    let _ = turbine.publish(expr, snap);
-                }
-                return Ok(Elaboration {
-                    ty: out_ty,
-                    usages: first_elab.usages,
-                });
-            } else {
-                return Err(Error::TypeMismatch {
-                    expr,
-                    expected: "Sigma".into(),
-                    found: format!("{:?}", expected),
-                });
-            }
+            return self.check_pair(expr, (first, second), expected, depth, env, types);
         }
 
         if let Expr::True | Expr::False = term {
@@ -928,37 +709,7 @@ impl<'a> Checker<'a> {
         }
 
         if let Expr::Refl(x) = term {
-            if let Value::IdType(ref ty_a, ref lhs, ref rhs) = expected {
-                let _x_elab = self.check(x, (**ty_a).clone(), depth, env, types)?;
-                let x_val = eval(self.ast, x, env, self.turbine);
-
-                let unified_lhs = self.convert(&x_val, lhs, depth);
-                let unified_rhs = self.convert(&x_val, rhs, depth);
-
-                if !unified_lhs || !unified_rhs {
-                    return Err(Error::TypeMismatch {
-                        expr,
-                        expected: format!("Id({:?}, {:?}, {:?})", ty_a, lhs, rhs),
-                        found: format!("refl({:?})", x_val),
-                    });
-                }
-
-                if let Some(turbine) = self.turbine {
-                    let snap =
-                        crate::turbine::AtomicElabSnapshot::from_value(&expected, Quantity::Zero);
-                    let _ = turbine.publish(expr, snap);
-                }
-                return Ok(Elaboration {
-                    ty: expected,
-                    usages: vec![],
-                });
-            } else {
-                return Err(Error::TypeMismatch {
-                    expr,
-                    expected: "IdType".into(),
-                    found: format!("{:?}", expected),
-                });
-            }
+            return self.check_refl(expr, x, expected, depth, env, types);
         }
 
         // A hole is a term of the expected type, to be determined by unification.
@@ -1012,6 +763,163 @@ impl<'a> Checker<'a> {
         })
     }
 
+    fn check_lambda(
+        &mut self,
+        expr: ExprId,
+        (plicity, quantity, body): (crate::ast::Plicity, Quantity, ExprId),
+        expected: Value,
+        depth: usize,
+        env: &[Value],
+        types: &[Value],
+    ) -> Result<Elaboration, Error> {
+        if let Value::Pi(plic, decl_q, dom, cod_closure) = expected {
+            if plicity != plic {
+                return Err(Error::PlicityMismatch {
+                    expr,
+                    expected: plic,
+                    found: plicity,
+                });
+            }
+            if quantity != decl_q {
+                return Err(Error::QuantityMismatch {
+                    expr,
+                    expected: decl_q,
+                    found: quantity,
+                });
+            }
+            let var = Value::Neutral(crate::eval::Neutral::Var(Level(depth)));
+            let mut new_env = env.to_vec();
+            new_env.push(var.clone());
+
+            let expected_body_ty = cod_closure.clone().instantiate(self.ast, var, self.turbine);
+            let mut new_types = types.to_vec();
+            new_types.push((*dom).clone());
+
+            let mut body_elab =
+                self.check(body, expected_body_ty, depth + 1, &new_env, &new_types)?;
+
+            let observed = if body_elab.usages.len() > depth {
+                body_elab.usages[depth]
+            } else {
+                Quantity::Zero
+            };
+            if !decl_q.permits(observed) {
+                return Err(Error::UsageMismatch {
+                    expr,
+                    declared: decl_q,
+                    observed,
+                });
+            }
+
+            // Truncate the usage of the variable we just bound
+            if body_elab.usages.len() > depth {
+                body_elab.usages.truncate(depth);
+            }
+
+            let out_ty = Value::Pi(plic, decl_q, dom, cod_closure);
+            if let Some(turbine) = self.turbine {
+                let snap = crate::turbine::AtomicElabSnapshot::from_value(&out_ty, Quantity::Zero);
+                let _ = turbine.publish(expr, snap);
+            }
+            Ok(Elaboration {
+                ty: out_ty,
+                usages: body_elab.usages,
+            })
+        } else {
+            Err(Error::ExpectedFunction {
+                expr,
+                found: format!("{:?}", expected),
+            })
+        }
+    }
+
+    fn check_pair(
+        &mut self,
+        expr: ExprId,
+        (first, second): (ExprId, ExprId),
+        expected: Value,
+        depth: usize,
+        env: &[Value],
+        types: &[Value],
+    ) -> Result<Elaboration, Error> {
+        if let Value::Sigma(decl_q, dom, cod_closure) = expected {
+            let mut first_elab = self.check(first, (*dom).clone(), depth, env, types)?;
+            for u in first_elab.usages.iter_mut() {
+                *u = u.times(decl_q);
+            }
+            let first_val = eval(self.ast, first, env, self.turbine);
+            let expected_second =
+                cod_closure
+                    .clone()
+                    .instantiate(self.ast, first_val, self.turbine);
+            let second_elab = self.check(second, expected_second, depth, env, types)?;
+
+            let max_len = first_elab.usages.len().max(second_elab.usages.len());
+            first_elab.usages.resize(max_len, Quantity::Zero);
+            for (i, u) in second_elab.usages.into_iter().enumerate() {
+                first_elab.usages[i] = first_elab.usages[i].plus(u);
+            }
+
+            let out_ty = Value::Sigma(decl_q, dom, cod_closure);
+            if let Some(turbine) = self.turbine {
+                let snap = crate::turbine::AtomicElabSnapshot::from_value(&out_ty, Quantity::Zero);
+                let _ = turbine.publish(expr, snap);
+            }
+            Ok(Elaboration {
+                ty: out_ty,
+                usages: first_elab.usages,
+            })
+        } else {
+            Err(Error::TypeMismatch {
+                expr,
+                expected: "Sigma".into(),
+                found: format!("{:?}", expected),
+            })
+        }
+    }
+
+    fn check_refl(
+        &mut self,
+        expr: ExprId,
+        x: ExprId,
+        expected: Value,
+        depth: usize,
+        env: &[Value],
+        types: &[Value],
+    ) -> Result<Elaboration, Error> {
+        if let Value::IdType(ref ty_a, ref lhs, ref rhs) = expected {
+            let _x_elab = self.check(x, (**ty_a).clone(), depth, env, types)?;
+            let x_val = eval(self.ast, x, env, self.turbine);
+
+            let unified_lhs = self.convert(&x_val, lhs, depth);
+            let unified_rhs = self.convert(&x_val, rhs, depth);
+
+            if !unified_lhs || !unified_rhs {
+                return Err(Error::TypeMismatch {
+                    expr,
+                    expected: format!("Id({:?}, {:?}, {:?})", ty_a, lhs, rhs),
+                    found: format!("refl({:?})", x_val),
+                });
+            }
+
+            if let Some(turbine) = self.turbine {
+                let snap =
+                    crate::turbine::AtomicElabSnapshot::from_value(&expected, Quantity::Zero);
+                let _ = turbine.publish(expr, snap);
+            }
+            Ok(Elaboration {
+                ty: expected,
+                usages: vec![],
+            })
+        } else {
+            Err(Error::TypeMismatch {
+                expr,
+                expected: "IdType".into(),
+                found: format!("{:?}", expected),
+            })
+        }
+    }
+
     fn synth(
         &mut self,
         expr: ExprId,
@@ -1027,6 +935,38 @@ impl<'a> Checker<'a> {
         if let Some(turbine) = self.turbine {
             let snap = crate::turbine::AtomicElabSnapshot::from_value(&elab.ty, Quantity::Zero);
             let _ = turbine.publish(expr, snap);
+        }
+        Ok(elab)
+    }
+
+    // Programmatic ASTs can contain a longer successor chain than the parser
+    // accepts. Keep the same occurrence checks and publish only after success.
+    fn synth_successors(
+        &mut self,
+        first: ExprId,
+        depth: usize,
+        env: &[Value],
+        types: &[Value],
+    ) -> Result<Elaboration, Error> {
+        let mut tail = first;
+        while let Expr::Succ(next) = self.ast.expr(tail)? {
+            if core::mem::replace(&mut self.seen[tail.index], true) {
+                return Err(Error::SharedExpression(tail));
+            }
+            tail = next;
+        }
+        let elab = self.check(tail, Value::NatType, depth, env, types)?;
+        if let Some(turbine) = self.turbine {
+            let snap =
+                crate::turbine::AtomicElabSnapshot::from_value(&Value::NatType, Quantity::Zero);
+            let mut cursor = first;
+            while cursor != tail {
+                let Expr::Succ(next) = self.ast.expr(cursor)? else {
+                    break;
+                };
+                let _ = turbine.publish(cursor, snap);
+                cursor = next;
+            }
         }
         Ok(elab)
     }
@@ -1097,255 +1037,21 @@ impl<'a> Checker<'a> {
                 expected: "resolved term".into(),
                 found: format!("Meta({:?})", id),
             }),
-            Expr::If { cond, conseq, alt } => {
-                let cond_elab = self.check(cond, Value::Bool, depth, env, types)?;
-                let conseq_elab = self.synth(conseq, depth, env, types)?;
-                let alt_elab = self.check(alt, conseq_elab.ty.clone(), depth, env, types)?;
-
-                let branch_len = conseq_elab.usages.len().max(alt_elab.usages.len());
-                let mut branch_usages = vec![Quantity::Zero; branch_len];
-                for (i, slot) in branch_usages.iter_mut().enumerate() {
-                    let u_c = conseq_elab.usages.get(i).copied().unwrap_or(Quantity::Zero);
-                    let u_a = alt_elab.usages.get(i).copied().unwrap_or(Quantity::Zero);
-                    *slot = u_c.branch(u_a);
-                }
-
-                let mut usages = cond_elab.usages;
-                let max_len = usages.len().max(branch_usages.len());
-                usages.resize(max_len, Quantity::Zero);
-                for (i, u) in branch_usages.into_iter().enumerate() {
-                    usages[i] = usages[i].plus(u);
-                }
-
-                Ok(Elaboration {
-                    ty: conseq_elab.ty,
-                    usages,
-                })
-            }
-            Expr::Fst(body) => {
-                let body_elab = self.synth(body, depth, env, types)?;
-                if let Value::Sigma(q, dom, _) = body_elab.ty {
-                    if q == Quantity::Zero {
-                        return Err(Error::UsageMismatch {
-                            expr,
-                            declared: Quantity::Zero,
-                            observed: Quantity::One,
-                        });
-                    }
-                    Ok(Elaboration {
-                        ty: *dom,
-                        usages: body_elab.usages,
-                    })
-                } else {
-                    Err(Error::TypeMismatch {
-                        expr: body,
-                        expected: "Sigma".into(),
-                        found: format!("{:?}", body_elab.ty),
-                    })
-                }
-            }
-            Expr::Snd(body) => {
-                let body_elab = self.synth(body, depth, env, types)?;
-                if let Value::Sigma(_q, _, cod_closure) = body_elab.ty {
-                    let body_val = eval(self.ast, body, env, self.turbine);
-                    let fst_val = crate::eval::first_projection(self.ast, body_val, self.turbine);
-                    Ok(Elaboration {
-                        ty: cod_closure.instantiate(self.ast, fst_val, self.turbine),
-                        usages: body_elab.usages,
-                    })
-                } else {
-                    Err(Error::TypeMismatch {
-                        expr: body,
-                        expected: "Sigma".into(),
-                        found: format!("{:?}", body_elab.ty),
-                    })
-                }
-            }
+            Expr::If { cond, conseq, alt } => self.synth_if(cond, conseq, alt, depth, env, types),
+            Expr::Fst(body) => self.synth_fst(expr, body, depth, env, types),
+            Expr::Snd(body) => self.synth_snd(body, depth, env, types),
             Expr::Sigma {
-                quantity: _,
-                domain,
-                codomain,
-            } => {
-                let dom_elab = self.synth(domain, depth, env, types)?;
-                let u_dom = match dom_elab.ty {
-                    Value::Universe(u) => u,
-                    _ => {
-                        return Err(Error::TypeMismatch {
-                            expr: domain,
-                            expected: "Universe".into(),
-                            found: format!("{:?}", dom_elab.ty),
-                        });
-                    }
-                };
-                let var = Value::Neutral(crate::eval::Neutral::Var(Level(depth)));
-                let mut new_env = env.to_vec();
-                new_env.push(var);
-                let dom_val = eval(self.ast, domain, env, self.turbine);
-                let mut new_types = types.to_vec();
-                new_types.push(dom_val);
-                let cod_elab = self.synth(codomain, depth + 1, &new_env, &new_types)?;
-                let u_cod = match cod_elab.ty {
-                    Value::Universe(u) => u,
-                    _ => {
-                        return Err(Error::TypeMismatch {
-                            expr: codomain,
-                            expected: "Universe".into(),
-                            found: format!("{:?}", cod_elab.ty),
-                        });
-                    }
-                };
-                Ok(Elaboration {
-                    ty: Value::Universe(u_dom.max(u_cod)),
-                    usages: vec![],
-                })
+                domain, codomain, ..
             }
-            Expr::Pi {
-                plicity: _,
-                quantity: _,
-                domain,
-                codomain,
-            } => {
-                let dom_elab = self.synth(domain, depth, env, types)?;
-                let u_dom = match dom_elab.ty {
-                    Value::Universe(u) => u,
-                    _ => {
-                        return Err(Error::TypeMismatch {
-                            expr: domain,
-                            expected: "Universe".into(),
-                            found: format!("{:?}", dom_elab.ty),
-                        });
-                    }
-                };
-                let var = Value::Neutral(crate::eval::Neutral::Var(Level(depth)));
-                let mut new_env = env.to_vec();
-                new_env.push(var);
-                let dom_val = eval(self.ast, domain, env, self.turbine);
-                let mut new_types = types.to_vec();
-                new_types.push(dom_val);
-                let cod_elab = self.synth(codomain, depth + 1, &new_env, &new_types)?;
-                let u_cod = match cod_elab.ty {
-                    Value::Universe(u) => u,
-                    _ => {
-                        return Err(Error::TypeMismatch {
-                            expr: codomain,
-                            expected: "Universe".into(),
-                            found: format!("{:?}", cod_elab.ty),
-                        });
-                    }
-                };
-                Ok(Elaboration {
-                    ty: Value::Universe(u_dom.max(u_cod)),
-                    usages: vec![],
-                })
-            }
-            Expr::Ann { term, ty } => {
-                let ty_elab = self.synth(ty, depth, env, types)?;
-                match ty_elab.ty {
-                    Value::Universe(_) => {}
-                    _ => {
-                        return Err(Error::TypeMismatch {
-                            expr: ty,
-                            expected: "Universe".into(),
-                            found: format!("{:?}", ty_elab.ty),
-                        });
-                    }
-                };
-                let ty_val = eval(self.ast, ty, env, self.turbine);
-                let elab = self.check(term, ty_val, depth, env, types)?;
-                Ok(elab)
-            }
+            | Expr::Pi {
+                domain, codomain, ..
+            } => self.synth_formation(domain, codomain, depth, env, types),
+            Expr::Ann { term, ty } => self.synth_annotation(term, ty, depth, env, types),
             Expr::App {
                 plicity,
                 function,
                 argument,
-            } => {
-                let mut f_elab = self.synth(function, depth, env, types)?;
-
-                #[cfg(feature = "std")]
-                let mut implicits_to_insert = Vec::new();
-                #[cfg(feature = "std")]
-                while let Value::Pi(plic, _decl_q, dom, cod) = f_elab.ty.clone() {
-                    if plic == crate::ast::Plicity::Implicit
-                        && plicity == crate::ast::Plicity::Explicit
-                    {
-                        if let Some(turbine) = self.turbine {
-                            let meta_val_id = turbine.new_meta_in_context(env.len());
-                            let meta_val = Value::Meta(meta_val_id, env.to_vec());
-                            f_elab.ty = cod.instantiate(self.ast, meta_val, self.turbine);
-                            implicits_to_insert.push(meta_val_id);
-                            self.metas.push(MetaRecord {
-                                expr,
-                                meta: meta_val_id,
-                                context: types.to_vec(),
-                                expected: *dom,
-                            });
-                            continue;
-                        }
-                        return Err(Error::TypeMismatch {
-                            expr: function,
-                            expected: "explicit arguments".to_string(),
-                            found: "implicit inference requires std and a turbine".to_string(),
-                        });
-                    } else {
-                        break;
-                    }
-                }
-
-                #[cfg(not(feature = "std"))]
-                if matches!(f_elab.ty, Value::Pi(crate::ast::Plicity::Implicit, ..))
-                    && plicity == crate::ast::Plicity::Explicit
-                {
-                    return Err(Error::TypeMismatch {
-                        expr: function,
-                        expected: "explicit arguments".to_string(),
-                        found: "implicit inference requires std and a turbine".to_string(),
-                    });
-                }
-
-                // `eval` re-applies inserted arguments at every evaluation of this
-                // node through the engine, so the node is recorded even when none
-                // were inserted: an elaboration that inserts must not share it.
-                #[cfg(feature = "std")]
-                if let Some(turbine) = self.turbine {
-                    if !turbine.bind_application(expr, implicits_to_insert) {
-                        return Err(Error::SharedExpression(expr));
-                    }
-                }
-
-                if let Value::Pi(plic, decl_q, dom, cod) = f_elab.ty {
-                    if plicity != plic {
-                        return Err(Error::PlicityMismatch {
-                            expr,
-                            expected: plic,
-                            found: plicity,
-                        });
-                    }
-                    let mut arg_elab = self.check(argument, *dom, depth, env, types)?;
-
-                    // Multiply argument usages by the Pi declared quantity
-                    for u in arg_elab.usages.iter_mut() {
-                        *u = u.times(decl_q);
-                    }
-
-                    // Merge usages using `plus`
-                    let max_len = f_elab.usages.len().max(arg_elab.usages.len());
-                    f_elab.usages.resize(max_len, Quantity::Zero);
-                    for (i, u) in arg_elab.usages.into_iter().enumerate() {
-                        f_elab.usages[i] = f_elab.usages[i].plus(u);
-                    }
-
-                    let arg_val = eval(self.ast, argument, env, self.turbine);
-                    Ok(Elaboration {
-                        ty: cod.instantiate(self.ast, arg_val, self.turbine),
-                        usages: f_elab.usages,
-                    })
-                } else {
-                    Err(Error::ExpectedFunction {
-                        expr: function,
-                        found: format!("{:?}", f_elab.ty),
-                    })
-                }
-            }
+            } => self.synth_app(expr, (plicity, function, argument), depth, env, types),
             Expr::Lambda { .. } => Err(Error::CannotInferLambda(expr)),
             Expr::Pair { .. } => Err(Error::CannotInferLambda(expr)),
             Expr::NatType => {
@@ -1356,49 +1062,309 @@ impl<'a> Checker<'a> {
                 let ty = Value::NatType;
                 Ok(Elaboration { ty, usages: vec![] })
             }
-            Expr::Succ(n) => {
-                let n_elab = self.check(n, Value::NatType, depth, env, types)?;
-                Ok(Elaboration {
-                    ty: Value::NatType,
-                    usages: n_elab.usages,
-                })
-            }
+            Expr::Succ(n) => self.synth_successors(n, depth, env, types),
             Expr::Ind { mot, z, s, target } => {
                 self.synth_ind((mot, z, s, target), depth, env, types)
             }
-            Expr::IdType { ty, lhs, rhs } => {
-                let ty_elab = self.synth(ty, depth, env, types)?;
-                let u_level = match ty_elab.ty {
-                    Value::Universe(u) => u,
-                    _ => {
-                        return Err(Error::TypeMismatch {
-                            expr: ty,
-                            expected: "Universe".into(),
-                            found: format!("{:?}", ty_elab.ty),
-                        });
-                    }
-                };
-                let ty_val = eval(self.ast, ty, env, self.turbine);
-                let _lhs_elab = self.check(lhs, ty_val.clone(), depth, env, types)?;
-                let _rhs_elab = self.check(rhs, ty_val, depth, env, types)?;
-
-                Ok(Elaboration {
-                    ty: Value::Universe(u_level),
-                    usages: vec![],
-                })
-            }
-            Expr::Refl(x) => {
-                let x_elab = self.synth(x, depth, env, types)?;
-                let x_val = eval(self.ast, x, env, self.turbine);
-                let ty = Value::IdType(
-                    Box::new(x_elab.ty),
-                    Box::new(x_val.clone()),
-                    Box::new(x_val),
-                );
-                Ok(Elaboration { ty, usages: vec![] })
-            }
+            Expr::IdType { ty, lhs, rhs } => self.synth_identity(ty, lhs, rhs, depth, env, types),
+            Expr::Refl(x) => self.synth_refl(x, depth, env, types),
             Expr::J { mot, base, target } => self.synth_j(mot, base, target, depth, env, types),
         }
+    }
+
+    fn synth_formation(
+        &mut self,
+        domain: ExprId,
+        codomain: ExprId,
+        depth: usize,
+        env: &[Value],
+        types: &[Value],
+    ) -> Result<Elaboration, Error> {
+        let dom_elab = self.synth(domain, depth, env, types)?;
+        let u_dom = match dom_elab.ty {
+            Value::Universe(u) => u,
+            _ => {
+                return Err(Error::TypeMismatch {
+                    expr: domain,
+                    expected: "Universe".into(),
+                    found: format!("{:?}", dom_elab.ty),
+                });
+            }
+        };
+        let var = Value::Neutral(crate::eval::Neutral::Var(Level(depth)));
+        let mut new_env = env.to_vec();
+        new_env.push(var);
+        let dom_val = eval(self.ast, domain, env, self.turbine);
+        let mut new_types = types.to_vec();
+        new_types.push(dom_val);
+        let cod_elab = self.synth(codomain, depth + 1, &new_env, &new_types)?;
+        let u_cod = match cod_elab.ty {
+            Value::Universe(u) => u,
+            _ => {
+                return Err(Error::TypeMismatch {
+                    expr: codomain,
+                    expected: "Universe".into(),
+                    found: format!("{:?}", cod_elab.ty),
+                });
+            }
+        };
+        Ok(Elaboration {
+            ty: Value::Universe(u_dom.max(u_cod)),
+            usages: vec![],
+        })
+    }
+
+    fn synth_if(
+        &mut self,
+        cond: ExprId,
+        conseq: ExprId,
+        alt: ExprId,
+        depth: usize,
+        env: &[Value],
+        types: &[Value],
+    ) -> Result<Elaboration, Error> {
+        let cond_elab = self.check(cond, Value::Bool, depth, env, types)?;
+        let conseq_elab = self.synth(conseq, depth, env, types)?;
+        let alt_elab = self.check(alt, conseq_elab.ty.clone(), depth, env, types)?;
+
+        let branch_len = conseq_elab.usages.len().max(alt_elab.usages.len());
+        let mut branch_usages = vec![Quantity::Zero; branch_len];
+        for (i, slot) in branch_usages.iter_mut().enumerate() {
+            let u_c = conseq_elab.usages.get(i).copied().unwrap_or(Quantity::Zero);
+            let u_a = alt_elab.usages.get(i).copied().unwrap_or(Quantity::Zero);
+            *slot = u_c.branch(u_a);
+        }
+
+        let mut usages = cond_elab.usages;
+        let max_len = usages.len().max(branch_usages.len());
+        usages.resize(max_len, Quantity::Zero);
+        for (i, u) in branch_usages.into_iter().enumerate() {
+            usages[i] = usages[i].plus(u);
+        }
+
+        Ok(Elaboration {
+            ty: conseq_elab.ty,
+            usages,
+        })
+    }
+
+    fn synth_fst(
+        &mut self,
+        expr: ExprId,
+        body: ExprId,
+        depth: usize,
+        env: &[Value],
+        types: &[Value],
+    ) -> Result<Elaboration, Error> {
+        let body_elab = self.synth(body, depth, env, types)?;
+        if let Value::Sigma(q, dom, _) = body_elab.ty {
+            if q == Quantity::Zero {
+                return Err(Error::UsageMismatch {
+                    expr,
+                    declared: Quantity::Zero,
+                    observed: Quantity::One,
+                });
+            }
+            Ok(Elaboration {
+                ty: *dom,
+                usages: body_elab.usages,
+            })
+        } else {
+            Err(Error::TypeMismatch {
+                expr: body,
+                expected: "Sigma".into(),
+                found: format!("{:?}", body_elab.ty),
+            })
+        }
+    }
+
+    fn synth_snd(
+        &mut self,
+        body: ExprId,
+        depth: usize,
+        env: &[Value],
+        types: &[Value],
+    ) -> Result<Elaboration, Error> {
+        let body_elab = self.synth(body, depth, env, types)?;
+        if let Value::Sigma(_q, _, cod_closure) = body_elab.ty {
+            let body_val = eval(self.ast, body, env, self.turbine);
+            let fst_val = crate::eval::first_projection(self.ast, body_val, self.turbine);
+            Ok(Elaboration {
+                ty: cod_closure.instantiate(self.ast, fst_val, self.turbine),
+                usages: body_elab.usages,
+            })
+        } else {
+            Err(Error::TypeMismatch {
+                expr: body,
+                expected: "Sigma".into(),
+                found: format!("{:?}", body_elab.ty),
+            })
+        }
+    }
+
+    fn synth_app(
+        &mut self,
+        expr: ExprId,
+        (plicity, function, argument): (crate::ast::Plicity, ExprId, ExprId),
+        depth: usize,
+        env: &[Value],
+        types: &[Value],
+    ) -> Result<Elaboration, Error> {
+        let mut f_elab = self.synth(function, depth, env, types)?;
+
+        #[cfg(feature = "std")]
+        let mut implicits_to_insert = Vec::new();
+        #[cfg(feature = "std")]
+        while let Value::Pi(plic, _decl_q, dom, cod) = f_elab.ty.clone() {
+            if plic == crate::ast::Plicity::Implicit && plicity == crate::ast::Plicity::Explicit {
+                if let Some(turbine) = self.turbine {
+                    let meta_val_id = turbine.new_meta_in_context(env.len());
+                    let meta_val = Value::Meta(meta_val_id, env.to_vec());
+                    f_elab.ty = cod.instantiate(self.ast, meta_val, self.turbine);
+                    implicits_to_insert.push(meta_val_id);
+                    self.metas.push(MetaRecord {
+                        expr,
+                        meta: meta_val_id,
+                        context: types.to_vec(),
+                        expected: *dom,
+                    });
+                    continue;
+                }
+                return Err(Error::TypeMismatch {
+                    expr: function,
+                    expected: "explicit arguments".to_string(),
+                    found: "implicit inference requires std and a turbine".to_string(),
+                });
+            } else {
+                break;
+            }
+        }
+
+        #[cfg(not(feature = "std"))]
+        if matches!(f_elab.ty, Value::Pi(crate::ast::Plicity::Implicit, ..))
+            && plicity == crate::ast::Plicity::Explicit
+        {
+            return Err(Error::TypeMismatch {
+                expr: function,
+                expected: "explicit arguments".to_string(),
+                found: "implicit inference requires std and a turbine".to_string(),
+            });
+        }
+
+        // `eval` re-applies inserted arguments at every evaluation of this
+        // node through the engine, so the node is recorded even when none
+        // were inserted: an elaboration that inserts must not share it.
+        #[cfg(feature = "std")]
+        if let Some(turbine) = self.turbine {
+            if !turbine.bind_application(expr, implicits_to_insert) {
+                return Err(Error::SharedExpression(expr));
+            }
+        }
+
+        if let Value::Pi(plic, decl_q, dom, cod) = f_elab.ty {
+            if plicity != plic {
+                return Err(Error::PlicityMismatch {
+                    expr,
+                    expected: plic,
+                    found: plicity,
+                });
+            }
+            let mut arg_elab = self.check(argument, *dom, depth, env, types)?;
+
+            // Multiply argument usages by the Pi declared quantity
+            for u in arg_elab.usages.iter_mut() {
+                *u = u.times(decl_q);
+            }
+
+            // Merge usages using `plus`
+            let max_len = f_elab.usages.len().max(arg_elab.usages.len());
+            f_elab.usages.resize(max_len, Quantity::Zero);
+            for (i, u) in arg_elab.usages.into_iter().enumerate() {
+                f_elab.usages[i] = f_elab.usages[i].plus(u);
+            }
+
+            let arg_val = eval(self.ast, argument, env, self.turbine);
+            Ok(Elaboration {
+                ty: cod.instantiate(self.ast, arg_val, self.turbine),
+                usages: f_elab.usages,
+            })
+        } else {
+            Err(Error::ExpectedFunction {
+                expr: function,
+                found: format!("{:?}", f_elab.ty),
+            })
+        }
+    }
+
+    fn synth_annotation(
+        &mut self,
+        term: ExprId,
+        ty: ExprId,
+        depth: usize,
+        env: &[Value],
+        types: &[Value],
+    ) -> Result<Elaboration, Error> {
+        let ty_elab = self.synth(ty, depth, env, types)?;
+        match ty_elab.ty {
+            Value::Universe(_) => {}
+            _ => {
+                return Err(Error::TypeMismatch {
+                    expr: ty,
+                    expected: "Universe".into(),
+                    found: format!("{:?}", ty_elab.ty),
+                });
+            }
+        };
+        let ty_val = eval(self.ast, ty, env, self.turbine);
+        let elab = self.check(term, ty_val, depth, env, types)?;
+        Ok(elab)
+    }
+
+    fn synth_identity(
+        &mut self,
+        ty: ExprId,
+        lhs: ExprId,
+        rhs: ExprId,
+        depth: usize,
+        env: &[Value],
+        types: &[Value],
+    ) -> Result<Elaboration, Error> {
+        let ty_elab = self.synth(ty, depth, env, types)?;
+        let u_level = match ty_elab.ty {
+            Value::Universe(u) => u,
+            _ => {
+                return Err(Error::TypeMismatch {
+                    expr: ty,
+                    expected: "Universe".into(),
+                    found: format!("{:?}", ty_elab.ty),
+                });
+            }
+        };
+        let ty_val = eval(self.ast, ty, env, self.turbine);
+        let _lhs_elab = self.check(lhs, ty_val.clone(), depth, env, types)?;
+        let _rhs_elab = self.check(rhs, ty_val, depth, env, types)?;
+
+        Ok(Elaboration {
+            ty: Value::Universe(u_level),
+            usages: vec![],
+        })
+    }
+
+    fn synth_refl(
+        &mut self,
+        x: ExprId,
+        depth: usize,
+        env: &[Value],
+        types: &[Value],
+    ) -> Result<Elaboration, Error> {
+        let x_elab = self.synth(x, depth, env, types)?;
+        let x_val = eval(self.ast, x, env, self.turbine);
+        let ty = Value::IdType(
+            Box::new(x_elab.ty),
+            Box::new(x_val.clone()),
+            Box::new(x_val),
+        );
+        Ok(Elaboration { ty, usages: vec![] })
     }
 
     fn require_explicit(expr: ExprId, plicity: crate::ast::Plicity) -> Result<(), Error> {
