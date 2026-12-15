@@ -440,3 +440,118 @@ fn implicit_types_built_from_neutral_terms_are_accepted() {
         assert!(elaborate(&source).is_ok(), "{source}");
     }
 }
+
+#[test]
+fn unreadable_meta_requires_an_unapplied_universe_bound() {
+    let (ast, expr) = parse("Nat");
+    let turbine = TurbineEngine::for_ast(&ast);
+    let mut checker = Checker::with_turbine(&ast, &turbine);
+    let meta = turbine.new_meta_in_context(1);
+    let var = Value::Neutral(Neutral::Var(Level(0)));
+    assert!(turbine.solve_meta(meta, var.clone()));
+    checker.metas.push(MetaRecord {
+        expr,
+        meta,
+        context: vec![Value::Universe(1)],
+        expected: var,
+    });
+    let occurrence = Value::Meta(meta, vec![Value::Universe(0)]);
+    assert!(matches!(
+        checker.sort_of(&occurrence, &[], &turbine),
+        Sort::Unknown
+    ));
+    checker.metas[0].expected = Value::Universe(1);
+    assert!(matches!(
+        checker.sort_of(&occurrence, &[], &turbine),
+        Sort::Type(1)
+    ));
+    let applied = crate::eval::apply(
+        &ast,
+        Plicity::Explicit,
+        occurrence,
+        Value::True,
+        Some(&turbine),
+    );
+    assert!(matches!(
+        checker.sort_of(&applied, &[], &turbine),
+        Sort::Unknown
+    ));
+}
+
+fn pending_if(meta: MetaId, yes: Value, no: Value) -> Value {
+    Value::Neutral(Neutral::If(
+        Box::new(Neutral::Meta(meta, vec![])),
+        Box::new(yes),
+        Box::new(no),
+    ))
+}
+
+#[test]
+fn unification_reduces_the_second_component_after_solving_the_first() {
+    let ast = Ast::new();
+    let turbine = TurbineEngine::for_ast(&ast);
+    let c = turbine.new_meta();
+    let left = Value::Pair(
+        Box::new(Value::Meta(c, vec![])),
+        Box::new(pending_if(c, Value::True, Value::False)),
+    );
+    let right = Value::Pair(Box::new(Value::True), Box::new(Value::True));
+    assert!(Checker::unify(&ast, &left, &right, 0, &turbine));
+}
+
+#[test]
+fn head_reduction_continues_through_solutions_projections_and_branches() {
+    let ast = Ast::new();
+    let turbine = TurbineEngine::for_ast(&ast);
+    let c = turbine.new_meta();
+    let pair = turbine.new_meta();
+    let projection = Value::Neutral(Neutral::Fst(Box::new(Neutral::Meta(pair, vec![]))));
+    let inner = pending_if(c, Value::Universe(1), Value::Universe(0));
+    let outer = pending_if(c, inner, Value::Universe(0));
+    assert!(turbine.solve_meta(pair, Value::Pair(Box::new(outer), Box::new(Value::Unit))));
+    assert_eq!(
+        crate::eval::renormalise(&ast, projection.clone(), &turbine),
+        pending_if(
+            c,
+            pending_if(c, Value::Universe(1), Value::Universe(0)),
+            Value::Universe(0)
+        )
+    );
+    assert!(turbine.solve_meta(c, Value::True));
+    assert_eq!(
+        crate::eval::renormalise(&ast, projection, &turbine),
+        Value::Universe(1)
+    );
+}
+
+#[test]
+fn delayed_applications_preserve_each_arguments_plicity() {
+    let ast = Ast::new();
+    let turbine = TurbineEngine::for_ast(&ast);
+    let m = turbine.new_meta_in_context(1);
+    let f = Value::Neutral(Neutral::Var(Level(0)));
+    let apply = |p, fun, arg| crate::eval::apply(&ast, p, fun, arg, Some(&turbine));
+    let delayed = apply(
+        Plicity::Implicit,
+        Value::Meta(m, vec![f.clone()]),
+        Value::True,
+    );
+    let both = apply(Plicity::Explicit, delayed.clone(), Value::False);
+    assert!(turbine.solve_meta(m, f.clone()));
+    let implicit = apply(Plicity::Implicit, f.clone(), Value::True);
+    assert_eq!(turbine.force(&ast, delayed.clone()), implicit);
+    assert!(Checker::unify(
+        &ast,
+        &both,
+        &apply(Plicity::Explicit, implicit, Value::False),
+        1,
+        &turbine
+    ));
+    assert!(!Checker::unify(
+        &ast,
+        &delayed,
+        &apply(Plicity::Explicit, f, Value::True),
+        1,
+        &turbine
+    ));
+}

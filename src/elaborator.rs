@@ -498,14 +498,20 @@ impl<'a> Checker<'a> {
                 Some(ty) => self.sort_of_inhabitant(ty, turbine),
                 None => Sort::Unknown,
             },
-            // Still a metavariable: its solution cannot be read back here. One of
-            // this elaboration's own is classified by the type it was declared
-            // at. A universe declared there is closed, so it bounds the level
-            // under any instantiation.
-            Value::Meta(meta, _) => match self.metas.iter().find(|record| record.meta == meta) {
-                Some(record) => self.sort_of_inhabitant(record.expected.clone(), turbine),
-                None => Sort::Unknown,
-            },
+            // Substitution can turn an abstract type into a universe. Only a
+            // closed universe bound survives an unreadable substitution.
+            Value::Meta(meta, spine) => {
+                let Some(record) = self.metas.iter().find(|r| r.meta == meta) else {
+                    return Sort::Unknown;
+                };
+                if spine.len() != record.context.len() {
+                    return Sort::Unknown;
+                }
+                match crate::eval::renormalise(self.ast, record.expected.clone(), turbine) {
+                    Value::Universe(level) => Sort::Type(level),
+                    _ => Sort::Unknown,
+                }
+            }
         }
     }
 

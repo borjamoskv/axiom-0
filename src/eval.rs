@@ -340,10 +340,11 @@ pub fn apply(
         Value::Neutral(neu) => {
             Value::Neutral(Neutral::App(plicity, Box::new(neu), Box::new(argument)))
         }
-        Value::Meta(id, mut spine) => {
-            spine.push(argument);
-            Value::Meta(id, spine)
-        }
+        Value::Meta(id, spine) => Value::Neutral(Neutral::App(
+            plicity,
+            Box::new(Neutral::Meta(id, spine)),
+            Box::new(argument),
+        )),
         other => other,
     }
 }
@@ -412,39 +413,46 @@ pub(crate) fn renormalise(
     value: Value,
     turbine: &crate::turbine::TurbineEngine,
 ) -> Value {
-    match value {
-        Value::Neutral(neutral) => renormalise_neutral(ast, neutral, turbine),
-        other => turbine.force(ast, other),
-    }
-}
-
-#[cfg(feature = "std")]
-fn renormalise_neutral(
-    ast: &Ast,
-    neutral: Neutral,
-    turbine: &crate::turbine::TurbineEngine,
-) -> Value {
-    let head = |head: Neutral| renormalise_neutral(ast, head, turbine);
-    match neutral {
-        Neutral::Var(level) => Value::Neutral(Neutral::Var(level)),
-        Neutral::Meta(meta, spine) => turbine.force(ast, Value::Meta(meta, spine)),
-        Neutral::App(plicity, function, argument) => {
-            apply(ast, plicity, head(*function), *argument, Some(turbine))
-        }
-        Neutral::Fst(pair) => first_projection(ast, head(*pair), Some(turbine)),
-        Neutral::Snd(pair) => second_projection(ast, head(*pair), Some(turbine)),
-        Neutral::If(cond, conseq, alt) => match head(*cond) {
-            Value::True => *conseq,
-            Value::False => *alt,
-            other => match stuck_head(other) {
-                Ok(head) => Value::Neutral(Neutral::If(Box::new(head), conseq, alt)),
-                Err(other) => other,
+    let mut current = value;
+    loop {
+        // Only successful reductions restart the loop. A blocked eliminator
+        // retains its updated head and returns immediately.
+        let head = |n: Box<Neutral>| renormalise(ast, Value::Neutral(*n), turbine);
+        current = match current {
+            Value::Meta(id, spine) | Value::Neutral(Neutral::Meta(id, spine)) => {
+                let Some(solution) = turbine.read_solution(ast, id, &spine) else {
+                    return Value::Meta(id, spine);
+                };
+                solution
+            }
+            Value::Neutral(Neutral::App(p, fun, arg)) => match stuck_head(head(fun)) {
+                Ok(n) => return Value::Neutral(Neutral::App(p, Box::new(n), arg)),
+                Err(fun) => apply(ast, p, fun, *arg, Some(turbine)),
             },
-        },
-        Neutral::Ind(mot, z, s, target) => {
-            eval_ind(ast, *mot, *z, *s, head(*target), Some(turbine))
-        }
-        Neutral::J(mot, base, target) => eval_j(ast, *mot, *base, head(*target), Some(turbine)),
+            Value::Neutral(Neutral::Fst(pair)) => match stuck_head(head(pair)) {
+                Ok(n) => return Value::Neutral(Neutral::Fst(Box::new(n))),
+                Err(pair) => first_projection(ast, pair, Some(turbine)),
+            },
+            Value::Neutral(Neutral::Snd(pair)) => match stuck_head(head(pair)) {
+                Ok(n) => return Value::Neutral(Neutral::Snd(Box::new(n))),
+                Err(pair) => second_projection(ast, pair, Some(turbine)),
+            },
+            Value::Neutral(Neutral::If(cond, yes, no)) => match stuck_head(head(cond)) {
+                Ok(n) => return Value::Neutral(Neutral::If(Box::new(n), yes, no)),
+                Err(Value::True) => *yes,
+                Err(Value::False) => *no,
+                Err(other) => return other,
+            },
+            Value::Neutral(Neutral::Ind(mot, z, s, target)) => match stuck_head(head(target)) {
+                Ok(n) => return Value::Neutral(Neutral::Ind(mot, z, s, Box::new(n))),
+                Err(target) => eval_ind(ast, *mot, *z, *s, target, Some(turbine)),
+            },
+            Value::Neutral(Neutral::J(mot, base, target)) => match stuck_head(head(target)) {
+                Ok(n) => return Value::Neutral(Neutral::J(mot, base, Box::new(n))),
+                Err(target) => eval_j(ast, *mot, *base, target, Some(turbine)),
+            },
+            other => return other,
+        };
     }
 }
 

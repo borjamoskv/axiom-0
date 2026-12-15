@@ -242,7 +242,7 @@ impl core::error::Error for TurbineWriteError {
 const UNBOUND_ARENA: usize = usize::MAX;
 
 #[cfg(feature = "std")]
-use crate::ast::{Level, MetaId, Plicity};
+use crate::ast::{Level, MetaId};
 #[cfg(feature = "std")]
 use crate::eval::Neutral;
 #[cfg(feature = "std")]
@@ -439,9 +439,8 @@ impl TurbineEngine {
 
     /// Instantiates a new metavariable under a local context of `ctx_len` variables.
     ///
-    /// An occurrence is written `Value::Meta(id, spine)`; its first `ctx_len`
-    /// spine entries are the values of that context where the occurrence is
-    /// evaluated, and any further entries are arguments it was applied to.
+    /// The spine of `Value::Meta(id, spine)` holds exactly the creation
+    /// context. Further applications use `Neutral::App` to retain plicity.
     #[cfg(feature = "std")]
     pub fn new_meta_in_context(&self, ctx_len: usize) -> MetaId {
         let mut ctx = self.meta_ctx.write().unwrap_or_else(|e| e.into_inner());
@@ -600,38 +599,29 @@ impl TurbineEngine {
     /// instantiating it would need a substitution this kernel does not perform.
     #[cfg(feature = "std")]
     pub fn force(&self, ast: &Ast, val: Value) -> Value {
-        let mut val = val;
-        loop {
-            let Value::Meta(id, spine) = val else {
-                return val;
-            };
-            // Copy the solution out: applying it below re-enters the evaluator.
-            let solved = self
-                .meta_ctx
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(id.0)
-                .and_then(|entry| Some((entry.ctx_len, entry.solution.clone()?)));
-            let Some((ctx_len, solution)) = solved else {
-                return Value::Meta(id, spine);
-            };
-            let readable = solution.free_levels.iter().all(|&level| {
-                spine.get(level).is_some_and(|entry| {
-                    matches!(
-                        self.force(ast, entry.clone()),
-                        Value::Neutral(Neutral::Var(Level(bound))) if bound == level
-                    )
-                })
-            });
-            if !readable {
-                return Value::Meta(id, spine);
+        crate::eval::renormalise(ast, val, self)
+    }
+
+    /// Read one solution without holding the context lock during evaluation.
+    #[cfg(feature = "std")]
+    pub(crate) fn read_solution(&self, ast: &Ast, id: MetaId, spine: &[Value]) -> Option<Value> {
+        let solution = {
+            let ctx = self.meta_ctx.read().unwrap_or_else(|e| e.into_inner());
+            let entry = ctx.get(id.0)?;
+            if entry.ctx_len != spine.len() {
+                return None;
             }
-            let mut forced = solution.value;
-            for argument in spine.into_iter().skip(ctx_len) {
-                forced = crate::eval::apply(ast, Plicity::Explicit, forced, argument, Some(self));
-            }
-            val = forced;
-        }
+            entry.solution.clone()?
+        };
+        let readable = solution.free_levels.iter().all(|&level| {
+            spine.get(level).is_some_and(|entry| {
+                matches!(
+                    self.force(ast, entry.clone()),
+                    Value::Neutral(Neutral::Var(Level(bound))) if bound == level
+                )
+            })
+        });
+        readable.then_some(solution.value)
     }
 
     /// Number of atomic slots in the turbine.
