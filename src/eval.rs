@@ -7,6 +7,9 @@ pub enum Value {
     NatType,
     Zero,
     Succ(Box<Value>),
+    /// A nonempty run of Peano successors over a possibly open tail.
+    /// Use [`Value::successors`] to inspect either representation.
+    SuccRun(core::num::NonZeroUsize, Box<Value>),
     UnitType,
     Universe(u32),
     Pi(crate::ast::Plicity, Quantity, Box<Value>, Closure),
@@ -20,6 +23,66 @@ pub enum Value {
     Refl(Box<Value>),
     Meta(MetaId, Vec<Value>),
     Neutral(Neutral),
+}
+
+impl Value {
+    // Keep the familiar shape for small numerals. Bound the depth of derived
+    // Clone, Debug and Drop even when a short program computes a large Nat.
+    const INLINE_SUCC: usize = 128;
+
+    /// Count all leading successors and borrow the remainder. The wide sum
+    /// accommodates a machine word per node, even for nested runs.
+    pub fn successors(&self) -> (u128, &Self) {
+        let mut tail = self;
+        let mut count = 0u128;
+        loop {
+            match tail {
+                Self::Succ(n) => {
+                    count += 1;
+                    tail = n;
+                }
+                Self::SuccRun(k, n) => {
+                    count += k.get() as u128;
+                    tail = n;
+                }
+                _ => return (count, tail),
+            }
+        }
+    }
+
+    pub(crate) fn prefix(mut count: u128, mut tail: Self) -> Self {
+        while count > Self::INLINE_SUCC as u128 {
+            let chunk = count.min(usize::MAX as u128) as usize;
+            if let Some(k) = core::num::NonZeroUsize::new(chunk) {
+                tail = Self::SuccRun(k, Box::new(tail));
+            }
+            count -= chunk as u128;
+        }
+        for _ in 0..count {
+            tail = Self::Succ(Box::new(tail));
+        }
+        tail
+    }
+
+    fn add_successors(self, mut count: u128) -> Self {
+        let mut tail = self;
+        if count + tail.successors().0 <= Self::INLINE_SUCC as u128 {
+            return Self::prefix(count, tail);
+        }
+        loop {
+            match tail {
+                Self::Succ(n) => {
+                    count += 1;
+                    tail = *n;
+                }
+                Self::SuccRun(k, n) => {
+                    count += k.get() as u128;
+                    tail = *n;
+                }
+                other => return Self::prefix(count, other),
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -193,7 +256,14 @@ pub fn eval(
         Expr::Meta(id) => Value::Meta(id, Vec::new()),
         Expr::NatType => Value::NatType,
         Expr::Zero => Value::Zero,
-        Expr::Succ(n) => Value::Succ(Box::new(eval(ast, n, env, turbine))),
+        Expr::Succ(mut n) => {
+            let mut count = 1;
+            while let Ok(Expr::Succ(next)) = ast.expr(n) {
+                count += 1;
+                n = next;
+            }
+            eval(ast, n, env, turbine).add_successors(count)
+        }
         Expr::Ind { mot, z, s, target } => {
             let mot_val = eval(ast, mot, env, turbine);
             let z_val = eval(ast, z, env, turbine);
@@ -226,7 +296,11 @@ pub fn equiv(ast: &Ast, a: &Value, b: &Value, depth: usize) -> bool {
         (Value::UnitType, Value::UnitType) => true,
         (Value::NatType, Value::NatType) => true,
         (Value::Zero, Value::Zero) => true,
-        (Value::Succ(n1), Value::Succ(n2)) => equiv(ast, n1, n2, depth),
+        (Value::Succ(_) | Value::SuccRun(..), Value::Succ(_) | Value::SuccRun(..)) => {
+            let (left, x) = a.successors();
+            let (right, y) = b.successors();
+            left == right && equiv(ast, x, y, depth)
+        }
         (Value::IdType(t1, l1, r1), Value::IdType(t2, l2, r2)) => {
             equiv(ast, t1, t2, depth) && equiv(ast, l1, l2, depth) && equiv(ast, r1, r2, depth)
         }
@@ -464,29 +538,47 @@ fn eval_ind(
     target: Value,
     turbine: Option<&crate::turbine::TurbineEngine>,
 ) -> Value {
-    match scrutinee(ast, target, turbine) {
-        Value::Zero => z,
-        Value::Succ(n) => {
-            let ih = eval_ind(ast, mot, z, s.clone(), *n.clone(), turbine);
-            let step_applied = apply(ast, crate::ast::Plicity::Explicit, s, *n, turbine);
-            apply(
-                ast,
-                crate::ast::Plicity::Explicit,
-                step_applied,
-                ih,
-                turbine,
-            )
+    // Peel the target once. Fold from the base (or a stuck eliminator)
+    // outwards, passing each step its actual predecessor and previous result.
+    let mut tail = target;
+    let mut count = 0u128;
+    let mut result = loop {
+        tail = scrutinee(ast, tail, turbine);
+        match tail {
+            Value::Succ(n) => {
+                count += 1;
+                tail = *n;
+            }
+            Value::SuccRun(k, n) => {
+                count += k.get() as u128;
+                tail = *n;
+            }
+            Value::Zero => break z,
+            _ => {
+                break match stuck_head(tail.clone()) {
+                    Ok(head) => Value::Neutral(Neutral::Ind(
+                        Box::new(mot),
+                        Box::new(z),
+                        Box::new(s.clone()),
+                        Box::new(head),
+                    )),
+                    Err(other) => other,
+                };
+            }
         }
-        other => match stuck_head(other) {
-            Ok(head) => Value::Neutral(Neutral::Ind(
-                Box::new(mot),
-                Box::new(z),
-                Box::new(s),
-                Box::new(head),
-            )),
-            Err(other) => other,
-        },
+    };
+    for i in 0..count {
+        let predecessor = Value::prefix(i, tail.clone());
+        let step = apply(
+            ast,
+            crate::ast::Plicity::Explicit,
+            s.clone(),
+            predecessor,
+            turbine,
+        );
+        result = apply(ast, crate::ast::Plicity::Explicit, step, result, turbine);
     }
+    result
 }
 
 fn eval_j(

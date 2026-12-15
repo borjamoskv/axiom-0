@@ -242,7 +242,11 @@ pub struct Ast {
     expressions: Vec<Node>,
 }
 
+pub(crate) const MAX_TERM_DEPTH: usize = 128;
+
 struct Node {
+    // Recursive traversal depth, saturated beyond the supported limit.
+    height: u16,
     expression: Expr,
     span: Option<Span>,
 }
@@ -274,6 +278,11 @@ impl Ast {
     }
 
     fn push_spanned(&mut self, expression: Expr, span: Option<Span>) -> Result<ExprId, AstError> {
+        let mut height = 1;
+        let mut child = |id| -> Result<(), AstError> {
+            height = height.max(self.node(id)?.height.saturating_add(1));
+            Ok(())
+        };
         match expression {
             Expr::Pi {
                 domain, codomain, ..
@@ -281,11 +290,11 @@ impl Ast {
             | Expr::Sigma {
                 domain, codomain, ..
             } => {
-                self.expr(domain)?;
-                self.expr(codomain)?;
+                child(domain)?;
+                child(codomain)?;
             }
             Expr::Lambda { body, .. } | Expr::Fst(body) | Expr::Snd(body) => {
-                self.expr(body)?;
+                child(body)?;
             }
             Expr::App {
                 plicity: _,
@@ -296,39 +305,43 @@ impl Ast {
                 first: function,
                 second: argument,
             } => {
-                self.expr(function)?;
-                self.expr(argument)?;
+                child(function)?;
+                child(argument)?;
             }
             Expr::If { cond, conseq, alt } => {
-                self.expr(cond)?;
-                self.expr(conseq)?;
-                self.expr(alt)?;
+                child(cond)?;
+                child(conseq)?;
+                child(alt)?;
             }
             Expr::Ann { term, ty } => {
-                self.expr(term)?;
-                self.expr(ty)?;
+                child(term)?;
+                child(ty)?;
             }
             Expr::Succ(n) => {
-                self.expr(n)?;
+                // Both checking and evaluation peel a whole run iteratively.
+                let node = self.node(n)?;
+                height = node
+                    .height
+                    .saturating_add(u16::from(!matches!(node.expression, Expr::Succ(_))));
             }
             Expr::Ind { mot, z, s, target } => {
-                self.expr(mot)?;
-                self.expr(z)?;
-                self.expr(s)?;
-                self.expr(target)?;
+                child(mot)?;
+                child(z)?;
+                child(s)?;
+                child(target)?;
             }
             Expr::IdType { ty, lhs, rhs } => {
-                self.expr(ty)?;
-                self.expr(lhs)?;
-                self.expr(rhs)?;
+                child(ty)?;
+                child(lhs)?;
+                child(rhs)?;
             }
             Expr::Refl(x) => {
-                self.expr(x)?;
+                child(x)?;
             }
             Expr::J { mot, base, target } => {
-                self.expr(mot)?;
-                self.expr(base)?;
-                self.expr(target)?;
+                child(mot)?;
+                child(base)?;
+                child(target)?;
             }
             Expr::Var(_)
             | Expr::Universe(_)
@@ -351,8 +364,16 @@ impl Ast {
             arena: self.arena,
             index: self.expressions.len(),
         };
-        self.expressions.push(Node { expression, span });
+        self.expressions.push(Node {
+            expression,
+            span,
+            height,
+        });
         Ok(id)
+    }
+
+    pub(crate) fn height(&self, id: ExprId) -> Result<usize, AstError> {
+        self.node(id).map(|node| usize::from(node.height))
     }
 
     pub fn expr(&self, id: ExprId) -> Result<Expr, AstError> {
