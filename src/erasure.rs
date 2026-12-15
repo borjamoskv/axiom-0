@@ -89,7 +89,7 @@ impl RuntimeTerm {
     }
 
     // The raw C emitter also accepts hand-built trees. Check these iteratively
-    // before entering any of its recursive routines.
+    // before rendering, including unselected fields of literal pairs.
     fn count_with_depth_limit(&self, limit: usize) -> Option<usize> {
         let mut work = crate::stack::Stack::<_, 8>::new();
         work.push((self, limit));

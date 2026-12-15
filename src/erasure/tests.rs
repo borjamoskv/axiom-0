@@ -1197,12 +1197,16 @@ fn nested_mixed_binders_keep_the_outer_runtime_level() {
 }
 
 #[test]
-fn c_emission_has_an_independent_recursion_budget() {
+fn c_emission_accepts_512_levels_and_rejects_513() {
+    assert_eq!(codegen::MAX_C_DEPTH, 512);
     let mut term = RuntimeTerm::Nat(0);
     for _ in 1..codegen::MAX_C_DEPTH {
         term = RuntimeTerm::Succ(Box::new(term));
     }
-    assert!(try_emit_c_code(&term, "count_up").is_ok());
+    let code = try_emit_c_code(&term, "count_up").unwrap();
+    run_c(&alloc::format!(
+        "{code}\nint main(void) {{ return count_up() != 511ULL; }}"
+    ));
     let term = RuntimeTerm::Succ(Box::new(term));
     assert_eq!(
         try_emit_c_code(&term, "count_up"),
@@ -1212,4 +1216,82 @@ fn c_emission_has_an_independent_recursion_budget() {
         eval_runtime(&term, &[]),
         RuntimeTerm::Nat(codegen::MAX_C_DEPTH as u64)
     );
+}
+
+#[test]
+fn deep_c_branches_and_witness_fit_a_small_stack() {
+    let code = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let n = crate::ast::MAX_TERM_DEPTH - 1;
+            let src = alloc::format!(
+                "{}True{}",
+                "if True then ".repeat(n),
+                " else False".repeat(n)
+            );
+            let code = compile_c99_with_witness(&src, "deep").unwrap();
+            assert_eq!(code.matches("//| I\n").count(), n);
+            let plain = compile_c99(&src, "deep").unwrap();
+            assert!(code.ends_with(&plain));
+            code
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    run_c(&alloc::format!(
+        "{code}\nint main(void) {{ return !deep(); }}"
+    ));
+}
+
+#[test]
+fn deep_c_helpers_capture_only_live_levels() {
+    let src = alloc::format!(
+        "let pick : fn (x : Nat) -> fn (b : Bool) -> Nat = fn x -> fn b -> {}x{};",
+        "if b then ".repeat(480),
+        " else Z".repeat(480)
+    );
+    let code = compile_c99(&src, "pick").unwrap();
+    assert!(code.contains("_part_"));
+    run_c(&alloc::format!(
+        "{code}\nint main(void) {{return pick(7,true)!=7 || pick(7,false)!=0;}}"
+    ));
+}
+
+#[test]
+fn static_argument_fallback_discards_partial_branch_results() {
+    let src = "((fn f -> f Z) : fn (f : fn (x : Nat) -> Nat) -> Nat) (if True then ((fn x -> S(x)) : fn (x : Nat) -> Nat) else ((fn x -> x) : fn (x : Nat) -> Nat))";
+    let code = compile_c99_with_witness(src, "choose").unwrap();
+    run_c(&alloc::format!(
+        "{code}\nint main(void) {{return choose()!=1;}}"
+    ));
+}
+
+#[test]
+fn projection_paths_cross_word_boundaries_and_survive_branches() {
+    use RuntimeTerm::*;
+    let wrap = |mut term| {
+        for i in 0..130 {
+            let other = Box::new(Nat(99));
+            term = if i % 2 == 0 {
+                Pair(Box::new(term), other)
+            } else {
+                Pair(other, Box::new(term))
+            };
+        }
+        term
+    };
+    let mut tree = If {
+        cond: Box::new(Bool(false)),
+        conseq: Box::new(wrap(Nat(7))),
+        alt: Box::new(wrap(Nat(42))),
+    };
+    // Project the outermost pair first.
+    for i in (0..130).rev() {
+        tree = if i % 2 == 0 {
+            Fst(Box::new(tree))
+        } else {
+            Snd(Box::new(tree))
+        };
+    }
+    assert_selection_codegen(&[(tree, 42)]);
 }

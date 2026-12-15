@@ -135,7 +135,9 @@ pub fn compile_c99(source: &str, fn_name: &str) -> Result<String, CompileError> 
 /// policy. The consumer supplies the expected signature and linear parameters
 /// separately to the Lean checker in `crates/axiom-verify/check_export.py`. The
 /// hosted CLI also provides `--certify` for issuing a complete package.
-/// Generating the witness does not run that checker.
+/// Generating the witness does not run that checker. The independent
+/// usage-v1 checker currently accepts witness trees up to 128 levels,
+/// even though C generation accepts up to 512.
 pub fn compile_c99_with_witness(source: &str, fn_name: &str) -> Result<String, CompileError> {
     export(source, fn_name, true, None)
 }
@@ -170,6 +172,7 @@ fn export(
     let command = Parser::new(&tokens, &mut ast, &[])
         .parse_command()
         .map_err(CompileError::Parse)?;
+    drop(tokens);
     let root = match command {
         Command::Eval(expr)
         | Command::Let {
@@ -200,7 +203,11 @@ fn export(
         level += 1;
     }
     let result_type = scalar_type(&ty)?;
+    // The remaining passes only need the extracted tree and scalar ABI.
+    drop(ty);
+    drop(ast);
     let body = lower::specialize(&runtime, &quantities)?;
+    drop(runtime);
     if let Some(signature) = contract {
         if !quantities.contains(&Quantity::One) {
             return Err(CompileError::NoLinearInput);

@@ -248,7 +248,7 @@ pub struct Ast {
 
 /// Resource bound for syntax, checking and extracted trees. Iterative walks
 /// still consume heap space, and owned trees retain recursive destructors.
-/// The C backend enforces its own, smaller recursion budget.
+/// The C backend applies this budget to both specialization and emission.
 pub const MAX_TERM_DEPTH: usize = 512;
 
 // Public spans are validated before storage, so this inverted interval

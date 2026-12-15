@@ -26,6 +26,10 @@ impl<T, const N: usize> Stack<T, N> {
         }
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.used + self.extra.len()
+    }
+
     pub(crate) fn last(&self) -> Option<&T> {
         self.extra
             .last()
