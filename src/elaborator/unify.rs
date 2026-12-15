@@ -117,8 +117,11 @@ pub(super) fn compare(
                 pending.extend(x.into_iter().zip(y).rev().map(|(x, y)| Compare(x, y, d)));
             }
             (Value::Meta(m, sp), val) | (val, Value::Meta(m, sp)) => {
-                if !Checker::assign_meta(ast, m, &sp, &val, d, turbine) {
+                if Checker::assign_meta(ast, m, &sp, &val, d, turbine) {
+                    val.discard();
+                } else {
                     let Value::Meta(n, other) = val else {
+                        val.discard();
                         return false;
                     };
                     if !Checker::assign_meta(ast, n, &other, &Value::Meta(m, sp), d, turbine) {

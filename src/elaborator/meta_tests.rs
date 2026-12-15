@@ -695,3 +695,91 @@ fn inferred_open_arguments_report_external_dependencies() {
     let result = synthesize_with_turbine(&ast, root, &[Value::NatType], &engine).unwrap();
     assert_eq!(result.usages, vec![Quantity::Omega]);
 }
+
+#[test]
+fn inferred_dependent_family_instantiates_without_capturing_the_caller() {
+    let result = elaborate(&implicit_family_instance("Nat"));
+    assert!(result.is_ok(), "{result:?}");
+    assert!(elaborate(&implicit_family_instance("W")).is_err());
+}
+
+#[test]
+fn substitution_is_simultaneous_and_requires_exact_arity() {
+    let ast = Ast::new();
+    let turbine = TurbineEngine::for_ast(&ast);
+    let var = |i| Value::Neutral(Neutral::Var(Level(i)));
+    let m = turbine.new_meta_in_context(2);
+    let at = |a, b| Value::Meta(m, vec![a, b]);
+    let pair = |a, b| Value::Pair(Box::new(a), Box::new(b));
+    let solution = pair(var(0), var(1));
+    assert!(Checker::unify(
+        &ast,
+        &at(var(0), var(1)),
+        &solution,
+        2,
+        &turbine
+    ));
+    assert_eq!(
+        turbine.force(&ast, at(var(1), var(0))),
+        pair(var(1), var(0))
+    );
+    assert_eq!(
+        turbine.force(&ast, at(Value::Zero, Value::True)),
+        pair(Value::Zero, Value::True)
+    );
+    let short = Value::Meta(m, vec![Value::True]);
+    assert_eq!(turbine.force(&ast, short.clone()), short);
+    let long = Value::Meta(m, vec![Value::True, Value::Zero, Value::False]);
+    assert_eq!(turbine.force(&ast, long.clone()), long);
+}
+
+#[test]
+fn substitution_rebinds_closures_and_resumes_eliminators() {
+    let (ast, root) = parse("fn x -> fn y -> (x,y)");
+    let engine = TurbineEngine::for_ast(&ast);
+    let var = Value::Neutral(Neutral::Var(Level(0)));
+    let apply = |f, a| crate::eval::apply(&ast, Plicity::Explicit, f, a, Some(&engine));
+    let instantiate = |solution: Value, arg: Value| {
+        let id = engine.new_meta_in_context(1);
+        assert!(Checker::unify(
+            &ast,
+            &Value::Meta(id, vec![var.clone()]),
+            &solution,
+            1,
+            &engine
+        ));
+        engine.force(&ast, Value::Meta(id, vec![arg]))
+    };
+    let closure = apply(eval(&ast, root, &[], None), var.clone());
+    let rebound = instantiate(closure, Value::True);
+    assert_eq!(
+        apply(rebound, Value::False),
+        Value::Pair(Box::new(Value::True), Box::new(Value::False))
+    );
+    let fst = Neutral::Fst(Box::new(Neutral::Var(Level(0))));
+    let conditional = Value::Neutral(Neutral::If(
+        Box::new(fst),
+        Box::new(Value::Zero),
+        Box::new(Value::Unit),
+    ));
+    assert_eq!(
+        instantiate(
+            conditional,
+            Value::Pair(Box::new(Value::True), Box::new(Value::False))
+        ),
+        Value::Zero
+    );
+    let app = Value::Neutral(Neutral::App(
+        Plicity::Implicit,
+        Box::new(Neutral::Var(Level(0))),
+        Box::new(Value::True),
+    ));
+    assert_eq!(
+        instantiate(app, Value::Neutral(Neutral::Var(Level(3)))),
+        Value::Neutral(Neutral::App(
+            Plicity::Implicit,
+            Box::new(Neutral::Var(Level(3))),
+            Box::new(Value::True)
+        ))
+    );
+}
