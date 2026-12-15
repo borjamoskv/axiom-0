@@ -11,6 +11,11 @@ use CopyTo::{Head, Value};
 
 impl Clone for V {
     fn clone(&self) -> Self {
+        // Open contexts consist mostly of these leaves. Avoid starting
+        // a copy machine and allocating a work list for each variable.
+        if let V::Neutral(N::Var(level)) = self {
+            return V::Neutral(N::Var(*level));
+        }
         let mut result = V::Unit;
         copy(Value(self, &mut result));
         result

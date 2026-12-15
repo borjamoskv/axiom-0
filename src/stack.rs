@@ -26,6 +26,12 @@ impl<T, const N: usize> Stack<T, N> {
         }
     }
 
+    pub(crate) fn last(&self) -> Option<&T> {
+        self.extra
+            .last()
+            .or_else(|| self.prefix.get(self.used.checked_sub(1)?)?.as_ref())
+    }
+
     pub(crate) fn pop(&mut self) -> Option<T> {
         if let Some(value) = self.extra.pop() {
             return Some(value);

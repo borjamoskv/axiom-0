@@ -1,7 +1,7 @@
 //! Regression and measurement cases for deep inputs and shared solutions.
 use super::*;
 use crate::{
-    ast::Command,
+    ast::{Command, MAX_TERM_DEPTH},
     lexer::Lexer,
     parser::{ParseError, Parser},
 };
@@ -27,7 +27,11 @@ fn flat_and_grouped_eliminators_respect_the_depth_limit() {
             "{suffix}"
         );
     }
-    let input = format!("(True{}){}", ".1".repeat(80), ".2".repeat(80));
+    let input = format!(
+        "(True{}){}",
+        ".1".repeat(MAX_TERM_DEPTH / 2),
+        ".2".repeat(MAX_TERM_DEPTH / 2)
+    );
     assert!(matches!(
         parse(&input),
         Err(ParseError::NestingLimitExceeded { .. })
@@ -161,18 +165,22 @@ fn a_comparison_hit_requires_the_same_context() {
 
 #[test]
 fn parser_accepts_the_last_in_range_projection_and_rejects_the_next() {
-    let input = format!("True{}", ".1".repeat(127));
+    let input = format!("True{}", ".1".repeat(MAX_TERM_DEPTH - 1));
     let (ast, root) = parse(&input).unwrap();
-    assert_eq!(ast.height(root).unwrap(), 128);
+    assert_eq!(ast.height(root).unwrap(), MAX_TERM_DEPTH);
     assert!(matches!(
         synthesize(&ast, root, &[]),
         Err(Error::TypeMismatch { .. })
     ));
-    let nested = format!("{}Z{}", "S(".repeat(127), ")".repeat(127));
+    let nested = format!(
+        "{}Z{}",
+        "S(".repeat(MAX_TERM_DEPTH - 1),
+        ")".repeat(MAX_TERM_DEPTH - 1)
+    );
     let (ast, root) = parse(&nested).unwrap();
     assert_eq!(synthesize(&ast, root, &[]).unwrap().ty, Value::NatType);
     assert!(
-        matches!(parse(&format!("{input}.2")), Err(ParseError::NestingLimitExceeded{limit:128, span:Some(span)}) if span.start()==input.len())
+        matches!(parse(&format!("{input}.2")), Err(ParseError::NestingLimitExceeded{limit:MAX_TERM_DEPTH, span:Some(span)}) if span.start()==input.len())
     );
 }
 
@@ -221,7 +229,7 @@ fn syntax_only_spines_are_bounded_before_checking() {
     assert_eq!(ast.expression_count(), 40_001);
     let error = Error::NestingLimitExceeded {
         expr: root,
-        limit: 128,
+        limit: MAX_TERM_DEPTH,
     };
     assert_eq!(synthesize(&ast, root, &[]).unwrap_err(), error);
     assert_eq!(check(&ast, root, Value::Bool, &[]).unwrap_err(), error);
@@ -339,4 +347,101 @@ fn deep_solution_is_copied_instantiated_and_released_iteratively() {
     }
     assert_eq!(count, 20_000);
     assert_eq!(result, Value::True);
+}
+
+#[test]
+fn literal_runs_use_structural_depth_and_keep_spans() {
+    let n = 50_000;
+    let input = format!("{}Z{}", "S(".repeat(n), ")".repeat(n));
+    let (ast, root) = parse(&input).unwrap();
+    assert_eq!(ast.expression_count(), n + 1);
+    assert_eq!(ast.height(root).unwrap(), 2);
+    assert_eq!(
+        ast.span(root).unwrap(),
+        crate::ast::Span::new(0, input.len())
+    );
+    let Expr::Succ(inner) = ast.expr(root).unwrap() else {
+        panic!("expected successor")
+    };
+    assert_eq!(
+        ast.span(inner).unwrap(),
+        crate::ast::Span::new(2, input.len() - 1)
+    );
+    assert_eq!(synthesize(&ast, root, &[]).unwrap().ty, Value::NatType);
+    assert_eq!(
+        crate::erasure::erase_expression(&ast, root).unwrap(),
+        crate::erasure::RuntimeTerm::Nat(n as u64)
+    );
+    assert!(parse("S(S(Z)").is_err());
+    let (ast, root) = parse("S(S(Z) : Nat)").unwrap();
+    assert_eq!(eval(&ast, root, &[], None).successors(), (2, &Value::Zero));
+}
+
+#[test]
+fn nesting_budget_applies_to_nonliteral_arguments() {
+    let source = |n| format!("{}True{}", "(".repeat(n), ")".repeat(n));
+    assert!(parse(&source(MAX_TERM_DEPTH - 1)).is_ok());
+    assert!(matches!(
+        parse(&source(MAX_TERM_DEPTH)),
+        Err(ParseError::NestingLimitExceeded {
+            limit: MAX_TERM_DEPTH,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn visited_bits_cover_sparse_and_repeated_nodes() {
+    let mut ast = Ast::new();
+    let leaf = ast.push(Expr::True).unwrap();
+    for _ in 0..8192 {
+        ast.push(Expr::Unit).unwrap();
+    }
+    let root = ast
+        .push(Expr::If {
+            cond: leaf,
+            conseq: leaf,
+            alt: leaf,
+        })
+        .unwrap();
+    let mut checker = Checker::new(&ast);
+    assert!(checker.seen.extra.is_empty());
+    assert!(
+        matches!(checker.traverse(root,None,&[],&[]),Err(Error::SharedExpression(id)) if id==leaf)
+    );
+    assert!(checker.seen.extra.len() <= ast.expression_count() / usize::BITS as usize);
+    let mut seen = Visited::default();
+    for index in (0..=257).rev() {
+        assert!(seen.insert(index));
+    }
+    for index in 0..=257 {
+        assert!(!seen.insert(index));
+    }
+}
+
+#[test]
+fn nested_lambda_snapshots_preserve_the_declared_type() {
+    use crate::turbine::{AtomicElabSnapshot, TurbineEngine, TypeTag};
+    let n = MAX_TERM_DEPTH - 4;
+    let source = format!(
+        "({}True) : {}Bool",
+        "fn x -> ".repeat(n),
+        "fn (x : Bool) -> ".repeat(n)
+    );
+    let (ast, root) = parse(&source).unwrap();
+    let engine = TurbineEngine::for_ast(&ast);
+    let checked = synthesize_with_turbine(&ast, root, &[], &engine).unwrap();
+    assert!(matches!(checked.ty, Value::Pi(..)));
+    let Expr::Ann { mut term, .. } = ast.expr(root).unwrap() else {
+        panic!("expected annotation")
+    };
+    for _ in 0..n {
+        let snap = AtomicElabSnapshot::from_words(engine.try_snapshot(term, 1).unwrap().value);
+        assert_eq!(snap.type_tag, TypeTag::Pi);
+        assert_eq!(snap.quantity, Quantity::Omega);
+        let Expr::Lambda { body, .. } = ast.expr(term).unwrap() else {
+            panic!("expected lambda")
+        };
+        term = body;
+    }
 }

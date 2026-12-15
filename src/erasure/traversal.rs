@@ -221,7 +221,7 @@ pub(super) fn erase(ast: &Ast, root: ExprId) -> Result<R, AstError> {
                 }
                 Expr::Lambda { quantity, body, .. } => {
                     let (dom, cod) =
-                        extract_pi_domain_and_codomain(ast, expected.as_ref(), ctx.values.len());
+                        extract_pi_domain_and_codomain(ast, expected, ctx.values.len());
                     let keep = quantity != Quantity::Zero
                         && !dom.as_ref().is_some_and(is_type_or_proof_value);
                     ctx.bind(dom, keep);

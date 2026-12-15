@@ -1101,7 +1101,7 @@ fn erasure_bounds_open_runs_and_unchecked_trees() {
     let mut ast = Ast::new();
     let mut open = ast.push(Expr::Var(Level(0))).unwrap();
     let mut nested = ast.push(Expr::Zero).unwrap();
-    for _ in 0..127 {
+    for _ in 1..crate::ast::MAX_TERM_DEPTH {
         open = ast.push(Expr::Succ(open)).unwrap();
         nested = ast.push(Expr::Fst(nested)).unwrap();
     }
@@ -1111,7 +1111,10 @@ fn erasure_bounds_open_runs_and_unchecked_trees() {
     for root in [open, nested] {
         assert_eq!(
             erase_expression(&ast, root),
-            Err(AstError::ErasureDepthExceeded { root, limit: 128 })
+            Err(AstError::ErasureDepthExceeded {
+                root,
+                limit: crate::ast::MAX_TERM_DEPTH
+            })
         );
     }
 }
@@ -1120,7 +1123,7 @@ fn erasure_bounds_open_runs_and_unchecked_trees() {
 fn erasure_handles_nested_conditions_at_the_limit() {
     let mut ast = Ast::new();
     let mut root = ast.push(Expr::True).unwrap();
-    for _ in 0..127 {
+    for _ in 1..crate::ast::MAX_TERM_DEPTH {
         let cond = ast.push(Expr::True).unwrap();
         let alt = ast.push(Expr::False).unwrap();
         root = ast
@@ -1191,4 +1194,22 @@ fn nested_mixed_binders_keep_the_outer_runtime_level() {
         term = *body;
     }
     assert_eq!(term, RuntimeTerm::Var(0));
+}
+
+#[test]
+fn c_emission_has_an_independent_recursion_budget() {
+    let mut term = RuntimeTerm::Nat(0);
+    for _ in 1..codegen::MAX_C_DEPTH {
+        term = RuntimeTerm::Succ(Box::new(term));
+    }
+    assert!(try_emit_c_code(&term, "count_up").is_ok());
+    let term = RuntimeTerm::Succ(Box::new(term));
+    assert_eq!(
+        try_emit_c_code(&term, "count_up"),
+        Err(CodegenError::UnsupportedTerm("C emission depth exceeded"))
+    );
+    assert_eq!(
+        eval_runtime(&term, &[]),
+        RuntimeTerm::Nat(codegen::MAX_C_DEPTH as u64)
+    );
 }

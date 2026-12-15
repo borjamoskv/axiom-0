@@ -2,6 +2,9 @@ use super::RuntimeTerm;
 use alloc::{borrow::ToOwned, format, string::String, vec, vec::Vec};
 use core::fmt;
 
+// Shared by the recursive scalar specializer and the C emitter.
+pub(super) const MAX_C_DEPTH: usize = 128;
+
 /// A runtime term cannot be represented by the scalar C99 backend.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CodegenError {
@@ -90,6 +93,9 @@ pub(super) fn emit_function(
         || (signature.is_some() && fn_name.starts_with('_'))
     {
         return Err(CodegenError::InvalidFunctionName);
+    }
+    if term.count_with_depth_limit(MAX_C_DEPTH).is_none() {
+        return Err(CodegenError::UnsupportedTerm("C emission depth exceeded"));
     }
     // The raw runtime API historically emits name(). Checked exports have
     // a known parameter list and use the explicit C99 name(void) prototype.

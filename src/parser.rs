@@ -222,6 +222,53 @@ impl<'a> Parser<'a> {
         Ok(self.ast.push_spanned_exact(term, make_span(start, end))?)
     }
 
+    // A literal S(...S(Z)...) has constant checked height and erases to a
+    // scalar. Recognize only complete runs. Preserve each constructor and
+    // its source range without keeping a parser frame per successor.
+    fn numeral(&mut self, retry_at: &mut usize) -> Result<Option<ExprId>, ParseError> {
+        use TokenKind as K;
+        // An incomplete run may contain a complete literal as a suffix.
+        // Skip the unmatched prefix on subsequent probes to avoid rescanning.
+        if self.cursor < *retry_at {
+            return Ok(None);
+        }
+        let tokens = &self.tokens[self.cursor..];
+        let count = tokens
+            .chunks_exact(2)
+            .take_while(|pair| pair[0].kind == K::Succ && pair[1].kind == K::LParen)
+            .count();
+        let tail = &tokens[2 * count..];
+        *retry_at = self.cursor + 2 * count;
+        let Some((zero, rest)) = tail.split_first() else {
+            return Ok(None);
+        };
+        if zero.kind != K::Zero {
+            return Ok(None);
+        }
+        let closed = rest
+            .iter()
+            .take(count)
+            .take_while(|t| t.kind == K::RParen)
+            .count();
+        if closed < count {
+            *retry_at -= 2 * closed;
+            return Ok(None);
+        }
+        let mut id = self
+            .ast
+            .push_spanned_exact(Expr::Zero, convert_span(zero.span))?;
+        for (open, close) in tokens[..2 * count]
+            .chunks_exact(2)
+            .rev()
+            .zip(&rest[..count])
+        {
+            let span = make_span(open[0].span.start, close.span.end);
+            id = self.ast.push_spanned_exact(Expr::Succ(id), span)?;
+        }
+        self.cursor += 3 * count + 1;
+        Ok(Some(id))
+    }
+
     fn expression_loop(&mut self) -> Result<ExprId, ParseError> {
         use TokenKind as K;
         enum Frame<'a> {
@@ -243,6 +290,7 @@ impl<'a> Parser<'a> {
         let mut args = Stack::<ExprId, 4>::new();
         let mut result = None;
         let mut depth = 0;
+        let mut retry_numeral_at = 0;
         work.push(Expression);
         while let Some(frame) = work.pop() {
             let current = || result.ok_or(ParseError::UnexpectedEof);
@@ -400,6 +448,12 @@ impl<'a> Parser<'a> {
                             }
                         }
                         K::Succ | K::Ind | K::Refl | K::IdType | K::J | K::If => {
+                            if tok.kind == K::Succ {
+                                if let Some(id) = self.numeral(&mut retry_numeral_at)? {
+                                    result = Some(id);
+                                    continue;
+                                }
+                            }
                             self.advance();
                             if tok.kind != K::If {
                                 self.expect(K::LParen, "'('")?;
