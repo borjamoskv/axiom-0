@@ -8,12 +8,13 @@ Lean proofs in readable form.
 
 ## Producer
 
-Use the repository's Rust toolchain, Python 3 and Lean 4.36.0. To select
-Lean 4.37.0, install both versions with elan as described below.
+Use the repository's Rust toolchain, Python 3 and a single Lean installation.
+The examples select Lean 4.37.0 via elan. With a standalone installation,
+put `lean` on PATH and omit the environment variable.
 The following commands start in the repository root and use fresh output paths.
 
 ```sh
-export ELAN_TOOLCHAIN=leanprover/lean4:v4.36.0
+export ELAN_TOOLCHAIN=leanprover/lean4:v4.37.0
 out=$(mktemp -d)
 cargo run --locked -q --bin micro-axiom-0 -- --certify advance_block crates/checked-audio/advance.ax "$out/advance.axp" --delta 0 1 2
 cargo run --locked -q --bin micro-axiom-0 -- --verify "$out/advance.axp" --json
@@ -36,27 +37,26 @@ failed check produces no new package. Existing package and C paths are never
 overwritten. The Rust API `erasure::prepare_certificate` only prepares
 inputs for this process.
 
-## Lean 4.37 compatibility
+## Independent proof checking
 
-Lean 4.37 uses `Classical.choice` in the standard library definition of
-`WellFounded.fixF`. This dependency reaches the verifier through ordinary
-list and bit operations. A 4.37 transcript alone cannot certify a package
-under the existing axiom policy.
+Lean 4.37 implements `WellFounded.fixF` using `Classical.choice`. Ordinary
+list and bit operations bring that dependency into the host environment.
+[Replay.lean](Replay.lean) checks the proof dependencies again in an empty
+Lean kernel environment with trust level zero. It changes one definition
+there, providing the same type of well-founded recursion via `Acc.rec`.
+All theorem statements and proof bodies are replayed unchanged. The kernel
+checks every declaration in the closure, including the replacement.
 
-```sh
-elan toolchain install leanprover/lean4:v4.36.0
-elan toolchain install leanprover/lean4:v4.37.0
-export ELAN_TOOLCHAIN=leanprover/lean4:v4.37.0
-```
+`ProofReplay.agrees` proves pointwise agreement with the installed library
+by induction on accessibility. This comparison lives in the host environment
+and is outside the replayed proof closure. The executable checker uses the
+installed Lean runtime. The reported `#print axioms` results come from the
+fresh kernel environment. Replay rejects unsafe or partial dependencies and
+every axiom except `propext` and `Quot.sound`. The driver independently
+checks the complete ordered transcript and final verdict.
 
-With 4.37 selected, issuance and verification run the same embedded model
-on the same input snapshot twice, sequentially. The authoritative 4.36.0
-run must pass the original checks for all eight theorems. The additional
-4.37 run must agree on every verdict and theorem, allowing only the extra
-`Classical.choice` dependency in that second transcript. A missing proof
-toolchain, an incomplete report or disagreement prevents publication.
-The driver never installs a toolchain or changes the global default.
-Selecting 4.36.0 directly requires only that version and runs once.
+There is one Lean invocation per package. No second compiler, toolchain
+manager, network download or installation step is required during verification.
 
 ## Recipient
 
@@ -64,7 +64,7 @@ Obtain the verifier through a trusted channel independent of the package.
 Use a trusted Python 3 and Lean installation. You can inspect the complete
 checker by opening `axverify.py` as text. No Rust, C compiler, repository,
 third-party Python packages or network service is needed to verify a package
-once the required local toolchains are installed.
+once Lean is installed.
 
 ```sh
 python3 -I axverify.py advance.axp --source advance.ax --expect 'advance_block 1Nat Bool -> Nat' --delta 0 1 2 --emit-c advance.c
@@ -130,8 +130,8 @@ The postfix decoder reads at most 65,536 tokens and retains at most 1,023
 pending operands. Lean reconstructs the C helpers at the 254-parenthesis
 threshold, including the ordered free variables of each expression, before
 checking every output byte. The checker runs Lean synchronously on one worker.
-Both verifier bundles import only the required Lean Init modules to reduce
-the memory needed to load and check the proofs.
+The checker imports Lean's kernel replay and command elaboration modules
+for proof checking. It does not import the full Lean frontend.
 The producer uses the same decoder and verifier as the recipient.
 
 The verifier uses the Lean kernel to check general theorems and evaluates
@@ -150,7 +150,7 @@ python3 -B validate.py
 ```
 
 GitHub Actions runs the first suite separately on 4.36.0 and 4.37.0 for
-pull requests and pushes to `main`. Both jobs run even if one fails.
+pull requests and pushes to `main`. Each job installs only its own version.
 The first suite checks the real compiler, the separately exported checker,
 reproducibility, negative controls and preservation of existing files.
 The second adds native comparisons and an SMT check of the optimized audio

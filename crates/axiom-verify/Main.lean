@@ -2,6 +2,8 @@
 -- source file, check the exact same term for usage, bytes and translation.
 open ExportCheck
 
+run_cmd ProofReplay.check ProofReplay.common
+
 def checkExport (spec : String) (data : ByteArray) (original : Option String) :
     Except String Unit := do
   let req ← request spec

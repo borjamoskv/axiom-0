@@ -25,6 +25,4 @@ theorem exact_slots (flags : List Bool) (fits : flags.length + losses flags ≤ 
     run (2^64 - 1) 0 flags = flags.length + losses flags := by
   rw [total _ _ _ (Nat.zero_le _), Nat.zero_add, Nat.min_eq_right fits]
 
-#print axioms total
-#print axioms exact_slots
 end Timeline

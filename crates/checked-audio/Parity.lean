@@ -19,7 +19,9 @@ theorem correct (initial : Bool) (n : Nat) :
       · have next : (i+1) % 2 = 0 := by omega
         simp [even, next]
 
-#print axioms correct
 
 #eval Audio.matchFile "parity.c" ⟨"parity", [.bool, .nat], [0], .bool⟩ flip
 end Parity
+
+run_cmd ProofReplay.check [``Timeline.total, ``Timeline.exact_slots, ``Audio.advance_correct,
+  ``Audio.repeat_correct, ``Parity.correct]

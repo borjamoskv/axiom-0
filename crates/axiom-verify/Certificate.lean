@@ -48,8 +48,9 @@ theorem bounded {req : Request} {src : String} {data : ByteArray} {term : Term} 
     have bound := Delta.guaranteed args x input fits (by rw [arity]; exact proof.2)
     exact ⟨eq.symm, eq ▸ bound⟩
 
-#print axioms bounded
 end Certificate
+
+run_cmd ProofReplay.check (ProofReplay.common ++ [``Delta.guaranteed, ``Certificate.bounded])
 
 def main (args : List String) : IO UInt32 := do
   let [spec, idx, lo, hi] := args | return 2

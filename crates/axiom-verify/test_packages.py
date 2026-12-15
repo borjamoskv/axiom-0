@@ -4,6 +4,7 @@
 from hashlib import sha256
 import json
 import os
+import runpy
 from pathlib import Path
 import subprocess
 import sys
@@ -192,35 +193,51 @@ class Packages(unittest.TestCase):
         fake.chmod(0o700)
         self.reject(self.package, "unexpected proof transcript", env=dict(os.environ, PATH=str(self.root)))
 
-    def test_lean_437_never_substitutes_for_the_strict_proof(self):
-        # Exercise the exported verifier, including its subprocess boundary.
-        # Both transcripts look complete and both tools can claim success.
-        import runpy
+    def test_recipient_only_needs_one_lean_installation(self):
+        prefix = Path(execute(["lean", "--print-prefix"]).decode().strip())
+        env = dict(os.environ, PATH=str(prefix / "bin"), ELAN_HOME=str(self.root / "no-elan"))
+        env.pop("ELAN_TOOLCHAIN", None)
+        report = json.loads(execute([*self.verify, self.output, "--json"], self.root, env=env))
+        self.assertEqual(report["status"], "verified")
+
+    def test_forbidden_axiom_report_never_releases_c(self):
         names = runpy.run_path(str(HERE / "driver.py"))["THEOREMS"]
         strict = "".join(f"'{name}' depends on axioms: [propext]\n" for name in names)
-        extra = strict.replace("[propext]", "[propext, Classical.choice]")
-        verdict = "PASS translation usage bytes delta\n"
         with tempfile.TemporaryDirectory() as folder:
-            env = dict(os.environ, PATH=folder)
-            lean = Path(folder) / "lean"
-            elan = Path(folder) / "elan"
+            fake = Path(folder) / "lean"
+            for axiom in ["Classical.choice", "sorryAx"]:
+                altered = strict.replace("[propext]", f"[propext, {axiom}]", 1)
+                fake.write_text("#!/bin/sh\n/bin/cat <<'END'\n" + altered +
+                                "PASS translation usage bytes delta\nEND\n")
+                fake.chmod(0o700)
+                self.reject(self.package, "unexpected axiom report", env=dict(os.environ, PATH=folder))
 
-            def stub(path, transcript):
-                version = 'if [ "$1" = --version ]; then echo "Lean (version 4.37.0, test)"; exit 0; fi'
-                path.write_text("#!/bin/sh\n" + version + "\n/bin/cat <<'END'\n" + transcript + "END\n")
-                path.chmod(0o700)
+    def assert_replay_rejects(self, model, diagnostic):
+        with tempfile.TemporaryDirectory() as folder:
+            probe = Path(folder) / "Forbidden.lean"
+            probe.write_bytes(model)
+            run = subprocess.run(["lean", "-j1", "-DElab.async=false", probe.name],
+                                 cwd=folder, capture_output=True, timeout=600)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn(diagnostic, run.stdout + run.stderr)
 
-            stub(lean, extra + verdict)
-            self.reject(self.package, "requires elan", env=env)
-            stub(elan, extra + verdict)
-            self.reject(self.package, "unexpected axiom report", env=env)
-            stub(elan, strict + verdict)
-            stub(lean, extra + "PASS translation usage bytes\n")
-            self.reject(self.package, "transcript disagrees", env=env)
-            stub(lean, extra.replace("Classical.choice", "sorryAx") + verdict)
-            self.reject(self.package, "transcript disagrees", env=env)
-            stub(lean, verdict)
-            self.reject(self.package, "incomplete Lean 4.37 transcript", env=env)
+    def test_kernel_replay_rejects_hidden_choice(self):
+        # The real Lean process must follow the opaque dependency.
+        model = runpy.run_path(str(self.verifier))["MODEL"]
+        self.assert_replay_rejects(model + b"""
+opaque indirect : True := Classical.choice (Nonempty.intro True.intro)
+theorem forbidden : True := indirect
+run_cmd ProofReplay.check [``forbidden]
+""", b"forbidden proof axiom Classical.choice")
+
+    def test_kernel_rechecks_the_replacement_type(self):
+        # The modified metaprogram elaborates, but the replayed body cannot
+        # inhabit the original declaration type in the fresh environment.
+        model = runpy.run_path(str(self.verifier))["MODEL"]
+        body = b"mkConst ``ProofReplay.fixF (orig.levelParams.map Level.param)"
+        self.assertEqual(model.count(body), 1)
+        self.assert_replay_rejects(model.replace(body, b"mkConst ``True"),
+                                   b"while replaying declaration 'WellFounded.fixF'")
 
     def test_fold_invariant_and_erased_parameter_numbering(self):
         repeat = self.root / "repeat.axp"

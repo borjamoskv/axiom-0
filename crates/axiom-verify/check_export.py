@@ -9,7 +9,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 run_lean = runpy.run_path(str(HERE / "driver.py"))["run_lean"]
-MODEL = ("Usage.lean", "Check.lean", "Scalar.lean", "Translation.lean", "Source.lean")
+MODEL = ("Usage.lean", "Check.lean", "Scalar.lean", "Translation.lean", "Source.lean", "Replay.lean")
 HELP = """Usage:
   python3 check_export.py --source PROGRAM.ax FILE.c 'NAME 1Nat Bool -> Nat'
   python3 check_export.py FILE.c 'NAME 1Nat Bool -> Nat'

@@ -21,6 +21,8 @@ const MODEL: &str = concat!(
     "\n",
     include_str!("../crates/axiom-verify/Source.lean"),
     "\n",
+    include_str!("../crates/axiom-verify/Replay.lean"),
+    "\n",
     include_str!("../crates/axiom-verify/Delta.lean"),
     "\n",
     include_str!("../crates/axiom-verify/Certificate.lean"),
