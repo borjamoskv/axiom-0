@@ -5,6 +5,7 @@ use super::{Closure, Neutral, Value, stuck_head};
 #[cfg(feature = "std")]
 use crate::ast::MetaId;
 use crate::ast::{Ast, Expr, ExprId, Level, Plicity, Quantity};
+use crate::stack::Stack;
 use crate::turbine::TurbineEngine;
 use alloc::{boxed::Box, rc::Rc, vec::Vec};
 
@@ -45,9 +46,8 @@ enum Task<'a> {
     Pi(Option<Plicity>, Quantity, Closure),
     Force,
     Eliminate(Op, bool),
+    // Keep the two large operands on the value stack, not in every frame.
     Fold {
-        step: Value,
-        tail: Value,
         index: u128,
         count: u128,
     },
@@ -63,8 +63,8 @@ struct Machine<'a> {
     ast: &'a Ast,
     #[cfg(feature = "std")]
     turbine: Option<&'a TurbineEngine>,
-    tasks: Vec<Task<'a>>,
-    values: Vec<Value>,
+    tasks: Stack<Task<'a>, 8>,
+    values: Stack<Value, 4>,
 }
 
 pub(super) fn eval(
@@ -108,8 +108,8 @@ impl<'a> Machine<'a> {
             ast,
             #[cfg(feature = "std")]
             turbine,
-            tasks: Vec::new(),
-            values: Vec::new(),
+            tasks: Stack::new(),
+            values: Stack::new(),
         }
     }
 
@@ -139,8 +139,10 @@ impl<'a> Machine<'a> {
                 return Some(());
             }
             Swap => {
-                let n = self.values.len();
-                self.values.swap(n.checked_sub(1)?, n.checked_sub(2)?);
+                let top = self.values.pop()?;
+                let below = self.values.pop()?;
+                self.values.push(top);
+                self.values.push(below);
                 return Some(());
             }
             Branch(yes, no, env) => {
@@ -176,22 +178,24 @@ impl<'a> Machine<'a> {
                 }
             }
             Eliminate(op, resume) => return self.eliminate(op, resume),
-            Fold {
-                step,
-                tail,
-                index,
-                count,
-            } => {
-                let pred = Value::prefix(index, tail.clone());
-                let fun = step.clone();
-                if index + 1 < count {
+            Fold { index, count } => {
+                let result = self.values.pop()?;
+                let tail = self.values.pop()?;
+                let step = self.values.pop()?;
+                let (fun, base) = if index + 1 < count {
+                    let pair = (step.clone(), tail.clone());
+                    self.values.push(step);
+                    self.values.push(tail);
                     self.tasks.push(Fold {
-                        step,
-                        tail,
                         index: index + 1,
                         count,
                     });
-                }
+                    pair
+                } else {
+                    (step, tail)
+                };
+                self.values.push(result);
+                let pred = Value::prefix(index, base);
                 // The previous result remains below the step applied to the predecessor.
                 self.schedule(Op::App(Plicity::Explicit));
                 self.schedule(Op::App(Plicity::Explicit));
@@ -202,12 +206,10 @@ impl<'a> Machine<'a> {
             #[cfg(feature = "std")]
             Substitute(v, spine) => return self.substitute(v, spine),
             #[cfg(feature = "std")]
-            Meta(id, n) => {
-                Value::Meta(id, self.values.split_off(self.values.len().checked_sub(n)?))
-            }
+            Meta(id, n) => Value::Meta(id, self.values.take_last(n)?),
             #[cfg(feature = "std")]
             Rebind(binder, body, n) => {
-                let env = self.values.split_off(self.values.len().checked_sub(n)?);
+                let env = self.values.take_last(n)?;
                 let c = super::Closure { env, body };
                 match binder {
                     Binder::Lambda(p, q) => Value::Lam(p, q, c),
@@ -224,7 +226,10 @@ impl<'a> Machine<'a> {
 
     fn schedule(&mut self, op: Op) {
         self.tasks.push(Task::Eliminate(op, false));
-        self.tasks.push(Task::Force);
+        #[cfg(feature = "std")]
+        if self.turbine.is_some() {
+            self.tasks.push(Task::Force);
+        }
     }
 
     fn expression(&mut self, id: ExprId, env: Env<'a>) -> Option<()> {
@@ -465,12 +470,9 @@ impl<'a> Machine<'a> {
                 let base = self.values.pop()?;
                 let mot = self.values.pop()?;
                 if count > 0 {
-                    self.tasks.push(Task::Fold {
-                        step: step.clone(),
-                        tail: target.clone(),
-                        index: 0,
-                        count,
-                    });
+                    self.values.push(step.clone());
+                    self.values.push(target.clone());
+                    self.tasks.push(Task::Fold { index: 0, count });
                 }
                 match stuck_head(target) {
                     Ok(head) => Value::Neutral(Neutral::Ind(

@@ -1135,3 +1135,60 @@ fn erasure_handles_nested_conditions_at_the_limit() {
     let term = erase_expression(&ast, root).unwrap();
     assert_eq!(eval_runtime(&term, &[]), RuntimeTerm::Bool(true));
 }
+
+#[test]
+fn nested_branches_fit_on_a_small_stack() {
+    std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let n = crate::ast::MAX_TERM_DEPTH - 1;
+            let source = alloc::format!(
+                "{}True{}",
+                "if True then ".repeat(n),
+                " else False".repeat(n)
+            );
+            let term = assert_closed_erasure(&source, Value::True, RuntimeTerm::Bool(true));
+            assert_eq!(term.node_count(), 3 * n + 1);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn runtime_successors_use_explicit_frames() {
+    let mut term = RuntimeTerm::Nat(7);
+    for _ in 0..20000 {
+        term = RuntimeTerm::Succ(Box::new(term))
+    }
+    assert_eq!(term.node_count(), 20001);
+    assert_eq!(eval_runtime(&term, &[]), RuntimeTerm::Nat(20007));
+    // The test constructs a tree beyond the normal extraction depth limit.
+    for mut tree in [term.clone(), term] {
+        while let RuntimeTerm::Succ(inner) = tree {
+            tree = *inner;
+        }
+        assert_eq!(tree, RuntimeTerm::Nat(7));
+    }
+}
+
+#[test]
+fn nested_mixed_binders_keep_the_outer_runtime_level() {
+    let source = alloc::format!(
+        "(fn outer -> {}outer) : fn (outer : Bool) -> {}Bool",
+        "fn :^0 x -> fn y -> ".repeat(48),
+        "fn :^0 (x : Nat) -> fn (y : Bool) -> ".repeat(48)
+    );
+    let tokens = crate::lexer::Lexer::new(&source).tokenize_all().unwrap();
+    let mut ast = Ast::new();
+    let root = crate::parser::Parser::new(&tokens, &mut ast, &[])
+        .parse_expression()
+        .unwrap();
+    synthesize(&ast, root, &[]).unwrap();
+    let mut term = erase_expression(&ast, root).unwrap();
+    assert_eq!(term.node_count(), 50);
+    while let RuntimeTerm::Lam(body) = term {
+        term = *body;
+    }
+    assert_eq!(term, RuntimeTerm::Var(0));
+}
