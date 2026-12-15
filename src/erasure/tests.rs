@@ -1081,3 +1081,57 @@ fn differential_specialization_under_branches_recursion_and_captures() {
     }
     run_c(&(code + &main + "return 0; }"));
 }
+
+#[test]
+fn erasure_collapses_large_naturals_before_runtime() {
+    let mut ast = Ast::new();
+    let mut root = ast.push(Expr::Zero).unwrap();
+    for _ in 0..50_000 {
+        root = ast.push(Expr::Succ(root)).unwrap();
+    }
+    assert_eq!(synthesize(&ast, root, &[]).unwrap().ty, Value::NatType);
+    assert_eq!(
+        erase_expression(&ast, root).unwrap(),
+        RuntimeTerm::Nat(50_000)
+    );
+}
+
+#[test]
+fn erasure_bounds_open_runs_and_unchecked_trees() {
+    let mut ast = Ast::new();
+    let mut open = ast.push(Expr::Var(Level(0))).unwrap();
+    let mut nested = ast.push(Expr::Zero).unwrap();
+    for _ in 0..127 {
+        open = ast.push(Expr::Succ(open)).unwrap();
+        nested = ast.push(Expr::Fst(nested)).unwrap();
+    }
+    assert!(erase_expression(&ast, open).is_ok());
+    let open = ast.push(Expr::Succ(open)).unwrap();
+    let nested = ast.push(Expr::Fst(nested)).unwrap();
+    for root in [open, nested] {
+        assert_eq!(
+            erase_expression(&ast, root),
+            Err(AstError::ErasureDepthExceeded { root, limit: 128 })
+        );
+    }
+}
+
+#[test]
+fn erasure_handles_nested_conditions_at_the_limit() {
+    let mut ast = Ast::new();
+    let mut root = ast.push(Expr::True).unwrap();
+    for _ in 0..127 {
+        let cond = ast.push(Expr::True).unwrap();
+        let alt = ast.push(Expr::False).unwrap();
+        root = ast
+            .push(Expr::If {
+                cond,
+                conseq: root,
+                alt,
+            })
+            .unwrap();
+    }
+    assert_eq!(synthesize(&ast, root, &[]).unwrap().ty, Value::Bool);
+    let term = erase_expression(&ast, root).unwrap();
+    assert_eq!(eval_runtime(&term, &[]), RuntimeTerm::Bool(true));
+}

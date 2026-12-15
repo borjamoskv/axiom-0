@@ -222,6 +222,7 @@ pub enum AstError {
     ForeignExpr(ExprId),
     UnknownExpr(ExprId),
     InvalidSpan(Span),
+    ErasureDepthExceeded { root: ExprId, limit: usize },
 }
 
 impl fmt::Display for AstError {
@@ -229,6 +230,9 @@ impl fmt::Display for AstError {
         match self {
             Self::ForeignExpr(id) => write!(f, "expr {id} foreign"),
             Self::UnknownExpr(id) => write!(f, "expr {id} unknown"),
+            Self::ErasureDepthExceeded { root, limit } => {
+                write!(f, "expr {root} exceeds erasure depth {limit}")
+            }
             Self::InvalidSpan(span) => {
                 write!(f, "invalid span {}..{}", span.start, span.end)
             }
@@ -247,6 +251,9 @@ pub(crate) const MAX_TERM_DEPTH: usize = 128;
 struct Node {
     // Recursive traversal depth, saturated beyond the supported limit.
     height: u16,
+    // Zero denotes a literal Peano numeral, erased to one native integer.
+    // Open successors remain unary runtime nodes and count towards depth.
+    erasure_height: u16,
     expression: Expr,
     span: Option<Span>,
 }
@@ -279,8 +286,11 @@ impl Ast {
 
     fn push_spanned(&mut self, expression: Expr, span: Option<Span>) -> Result<ExprId, AstError> {
         let mut height = 1;
+        let mut erasure_height = 1;
         let mut child = |id| -> Result<(), AstError> {
-            height = height.max(self.node(id)?.height.saturating_add(1));
+            let node = self.node(id)?;
+            height = height.max(node.height.saturating_add(1));
+            erasure_height = erasure_height.max(node.erasure_height.max(1).saturating_add(1));
             Ok(())
         };
         match expression {
@@ -320,6 +330,11 @@ impl Ast {
             Expr::Succ(n) => {
                 // Both checking and evaluation peel a whole run iteratively.
                 let node = self.node(n)?;
+                erasure_height = if node.erasure_height == 0 {
+                    0
+                } else {
+                    node.erasure_height.saturating_add(1)
+                };
                 height = node
                     .height
                     .saturating_add(u16::from(!matches!(node.expression, Expr::Succ(_))));
@@ -364,12 +379,26 @@ impl Ast {
             arena: self.arena,
             index: self.expressions.len(),
         };
+        if matches!(expression, Expr::Zero) {
+            erasure_height = 0;
+        }
         self.expressions.push(Node {
+            erasure_height,
             expression,
             span,
             height,
         });
         Ok(id)
+    }
+
+    pub(crate) fn validate_erasure_depth(&self, root: ExprId) -> Result<(), AstError> {
+        if usize::from(self.node(root)?.erasure_height) > MAX_TERM_DEPTH {
+            return Err(AstError::ErasureDepthExceeded {
+                root,
+                limit: MAX_TERM_DEPTH,
+            });
+        }
+        Ok(())
     }
 
     pub(crate) fn height(&self, id: ExprId) -> Result<usize, AstError> {

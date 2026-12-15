@@ -101,6 +101,7 @@ impl RuntimeTerm {
 
 /// Erases proofs, types, and zero-quantity parameters from an elaborated AST.
 pub fn erase_expression(ast: &Ast, root: ExprId) -> Result<RuntimeTerm, AstError> {
+    ast.validate_erasure_depth(root)?;
     let mut level_map = Vec::new();
     let mut runtime_depth = 0;
     let mut ty_env = Vec::new();
@@ -382,13 +383,22 @@ fn erase_expr_rec_typed(
         Expr::False => Ok(RuntimeTerm::Bool(false)),
         Expr::Zero => Ok(RuntimeTerm::Nat(0)),
 
-        Expr::Succ(inner) => {
-            let erased_inner =
-                erase_expr_rec(ast, inner, level_map, runtime_depth, ty_env, val_env)?;
-            match erased_inner {
-                RuntimeTerm::Nat(n) => Ok(RuntimeTerm::Nat(n.saturating_add(1))),
-                other => Ok(RuntimeTerm::Succ(Box::new(other))),
+        Expr::Succ(mut inner) => {
+            let mut count = 1u64;
+            while let Expr::Succ(next) = ast.expr(inner)? {
+                count += 1;
+                inner = next;
             }
+            let mut tail = erase_expr_rec(ast, inner, level_map, runtime_depth, ty_env, val_env)?;
+            if let RuntimeTerm::Nat(n) = tail {
+                return Ok(RuntimeTerm::Nat(n.saturating_add(count)));
+            }
+            // Only open runs need a unary runtime representation. Their total
+            // depth was bounded before descending into the input tree.
+            for _ in 0..count {
+                tail = RuntimeTerm::Succ(Box::new(tail));
+            }
+            Ok(tail)
         }
 
         Expr::Var(Level(lvl)) => {
