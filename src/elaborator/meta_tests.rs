@@ -555,3 +555,39 @@ fn delayed_applications_preserve_each_arguments_plicity() {
         &turbine
     ));
 }
+
+#[test]
+fn solved_functions_select_the_correct_branch_during_evaluation() {
+    for (argument, expected) in [
+        ("True", Value::Zero),
+        ("False", Value::Succ(Box::new(Value::Zero))),
+    ] {
+        let source = format!(
+            "((fn f -> fn p -> if f {{{argument}}} then Z else S(Z)) :
+                fn (f : fn {{b : Bool}} -> Bool) ->
+                fn (p : Id(fn {{b : Bool}} -> Bool, f, fn {{b}} -> b)) -> Nat)
+                ? refl(fn {{b}} -> b)"
+        );
+        let (ast, root) = parse(&source);
+        let turbine = TurbineEngine::for_ast(&ast);
+        let result = synthesize_with_turbine(&ast, root, &[], &turbine).unwrap();
+        assert_eq!(result.ty, Value::NatType);
+        assert_eq!(eval(&ast, root, &[], Some(&turbine)), expected);
+    }
+}
+
+#[test]
+fn application_resumes_a_conditional_saved_before_solving_its_guard() {
+    let (ast, root) = parse("fn x -> x");
+    let turbine = TurbineEngine::for_ast(&ast);
+    let guard = turbine.new_meta();
+    let identity = eval(&ast, root, &[], Some(&turbine));
+    let other = Value::Neutral(Neutral::Var(Level(0)));
+    let function = pending_if(guard, identity, other);
+    let call = |f| crate::eval::apply(&ast, Plicity::Explicit, f, Value::True, Some(&turbine));
+    let blocked = call(function.clone());
+    assert!(matches!(blocked, Value::Neutral(Neutral::App(..))));
+    assert!(turbine.solve_meta(guard, Value::True));
+    assert_eq!(call(function), Value::True);
+    assert_eq!(turbine.force(&ast, blocked), Value::True);
+}

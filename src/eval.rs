@@ -335,7 +335,7 @@ pub fn apply(
     argument: Value,
     turbine: Option<&crate::turbine::TurbineEngine>,
 ) -> Value {
-    match function {
+    match scrutinee(ast, function, turbine) {
         Value::Lam(_, _, closure) => closure.instantiate(ast, argument, turbine),
         Value::Neutral(neu) => {
             Value::Neutral(Neutral::App(plicity, Box::new(neu), Box::new(argument)))
@@ -349,12 +349,12 @@ pub fn apply(
     }
 }
 
-/// Resolves a metavariable in scrutinee position through the hosted solver.
-///
-/// Only a [`Value::Meta`] can change, so canonical scrutinees take no lock.
+/// Resume eliminations blocked on a metavariable solved since evaluation.
+/// A neutral may have a solved head underneath applications or projections.
+/// Canonical scrutinees need no solver lookup.
 fn scrutinee(ast: &Ast, value: Value, turbine: Option<&crate::turbine::TurbineEngine>) -> Value {
     #[cfg(feature = "std")]
-    if let (Value::Meta(..), Some(turbine)) = (&value, turbine) {
+    if let (Value::Meta(..) | Value::Neutral(_), Some(turbine)) = (&value, turbine) {
         return turbine.force(ast, value);
     }
     #[cfg(not(feature = "std"))]
