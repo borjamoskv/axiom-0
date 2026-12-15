@@ -170,8 +170,8 @@ pub fn synthesize_with_turbine(
     let env = neutral_environment(types.len());
     validate_depth(ast, root)?;
     let mut checker = Checker::with_turbine(ast, turbine);
-    let elaboration = checker.synth(root, types.len(), &env, types)?;
-    checker.require_solved_metas()?;
+    let mut elaboration = checker.synth(root, types.len(), &env, types)?;
+    checker.require_solved_metas(types.len(), &mut elaboration.usages)?;
     Ok(elaboration)
 }
 
@@ -185,8 +185,8 @@ pub fn check_with_turbine(
     let env = neutral_environment(types.len());
     validate_depth(ast, root)?;
     let mut checker = Checker::with_turbine(ast, turbine);
-    let elaboration = checker.check(root, expected, types.len(), &env, types)?;
-    checker.require_solved_metas()?;
+    let mut elaboration = checker.check(root, expected, types.len(), &env, types)?;
+    checker.require_solved_metas(types.len(), &mut elaboration.usages)?;
     Ok(elaboration)
 }
 
@@ -333,6 +333,9 @@ struct MetaRecord {
     context: Vec<Value>,
     /// Type expected of it in that context.
     expected: Value,
+    // A solution has no syntactic usage vector. While leaving each binder,
+    // record the levels it must not capture. None denotes an erased position.
+    restrictions: Option<Vec<(usize, Quantity)>>,
 }
 
 pub struct Checker<'a> {
@@ -380,7 +383,13 @@ impl<'a> Checker<'a> {
     /// on a metavariable solved since. One that is still stuck on a metavariable
     /// could be a universe of any level: there only a type of level 0, which
     /// every universe contains, or a term that is no type at all, is accepted.
-    fn require_solved_metas(&self) -> Result<(), Error> {
+    fn require_solved_metas(
+        &self,
+        outer_depth: usize,
+        usages: &mut Vec<Quantity>,
+    ) -> Result<(), Error> {
+        #[cfg(not(feature = "std"))]
+        let _ = (outer_depth, usages);
         #[cfg(feature = "std")]
         if let Some(turbine) = self.turbine {
             for record in &self.metas {
@@ -392,10 +401,35 @@ impl<'a> Checker<'a> {
                 }
             }
             for record in &self.metas {
-                let Some(solution) = turbine.solution_value(record.meta) else {
-                    continue;
-                };
+                let (solution, levels) =
+                    turbine
+                        .solution_with_levels(record.meta)
+                        .ok_or(Error::UnsolvedMeta {
+                            expr: record.expr,
+                            meta: record.meta,
+                        })?;
                 let expected = crate::eval::renormalise(self.ast, record.expected.clone(), turbine);
+                if let Some(restrictions) = &record.restrictions {
+                    if !matches!(expected, Value::Universe(_) | Value::IdType(..)) {
+                        // Free levels are an upper bound, not a usage count. A
+                        // hidden use cannot be certified linear or erased.
+                        for &(level, declared) in restrictions {
+                            if levels.binary_search(&level).is_ok() {
+                                return Err(Error::UsageMismatch {
+                                    expr: record.expr,
+                                    declared,
+                                    observed: Quantity::Omega,
+                                });
+                            }
+                        }
+                        for level in levels.into_iter().take_while(|&level| level < outer_depth) {
+                            if usages.len() <= level {
+                                usages.resize(level + 1, Quantity::Zero);
+                            }
+                            usages[level] = Quantity::Omega;
+                        }
+                    }
+                }
                 // A term compared only at this exact type: nothing to lift.
                 if Self::is_plain_type(&expected) {
                     continue;
@@ -666,6 +700,34 @@ impl<'a> Checker<'a> {
         equiv(self.ast, a, b, depth)
     }
 
+    #[cfg(feature = "std")]
+    fn restrict_captures(&mut self, start: usize, level: usize, quantity: Quantity) {
+        if quantity != Quantity::Omega {
+            for record in &mut self.metas[start..] {
+                if let Some(restrictions) = &mut record.restrictions {
+                    restrictions.push((level, quantity));
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "std")]
+    fn erase_captures(&mut self, start: usize) {
+        for record in &mut self.metas[start..] {
+            record.restrictions = None;
+        }
+    }
+
+    // A previous constraint can expose a constructor needed by the next rule.
+    // Only reduce the head, keeping blocked and out-of-scope solutions opaque.
+    fn type_head(&self, ty: Value) -> Value {
+        #[cfg(feature = "std")]
+        if let Some(turbine) = self.turbine {
+            return turbine.force(self.ast, ty);
+        }
+        ty
+    }
+
     fn check(
         &mut self,
         expr: ExprId,
@@ -679,6 +741,7 @@ impl<'a> Checker<'a> {
             return Err(Error::SharedExpression(expr));
         }
 
+        let expected = self.type_head(expected);
         if let Expr::Lambda {
             plicity,
             quantity,
@@ -708,8 +771,9 @@ impl<'a> Checker<'a> {
             }
         }
 
-        if let Expr::Refl(x) = term {
-            return self.check_refl(expr, x, expected, depth, env, types);
+        // An unknown carrier can be inferred from the payload by synth_refl.
+        if let (Expr::Refl(x), Value::IdType(..)) = (&term, &expected) {
+            return self.check_refl(expr, *x, expected, depth, env, types);
         }
 
         // A hole is a term of the expected type, to be determined by unification.
@@ -725,6 +789,7 @@ impl<'a> Checker<'a> {
                 meta,
                 context: types.to_vec(),
                 expected: expected.clone(),
+                restrictions: Some(Vec::new()),
             });
             let snap = crate::turbine::AtomicElabSnapshot::from_value(&expected, Quantity::Zero);
             let _ = turbine.publish(expr, snap);
@@ -795,8 +860,12 @@ impl<'a> Checker<'a> {
             let mut new_types = types.to_vec();
             new_types.push((*dom).clone());
 
+            #[cfg(feature = "std")]
+            let start = self.metas.len();
             let mut body_elab =
                 self.check(body, expected_body_ty, depth + 1, &new_env, &new_types)?;
+            #[cfg(feature = "std")]
+            self.restrict_captures(start, depth, decl_q);
 
             let observed = if body_elab.usages.len() > depth {
                 body_elab.usages[depth]
@@ -843,7 +912,13 @@ impl<'a> Checker<'a> {
         types: &[Value],
     ) -> Result<Elaboration, Error> {
         if let Value::Sigma(decl_q, dom, cod_closure) = expected {
+            #[cfg(feature = "std")]
+            let start = self.metas.len();
             let mut first_elab = self.check(first, (*dom).clone(), depth, env, types)?;
+            #[cfg(feature = "std")]
+            if decl_q == Quantity::Zero {
+                self.erase_captures(start);
+            }
             for u in first_elab.usages.iter_mut() {
                 *u = u.times(decl_q);
             }
@@ -888,7 +963,11 @@ impl<'a> Checker<'a> {
         types: &[Value],
     ) -> Result<Elaboration, Error> {
         if let Value::IdType(ref ty_a, ref lhs, ref rhs) = expected {
+            #[cfg(feature = "std")]
+            let start = self.metas.len();
             let _x_elab = self.check(x, (**ty_a).clone(), depth, env, types)?;
+            #[cfg(feature = "std")]
+            self.erase_captures(start);
             let x_val = eval(self.ast, x, env, self.turbine);
 
             let unified_lhs = self.convert(&x_val, lhs, depth);
@@ -979,7 +1058,9 @@ impl<'a> Checker<'a> {
         env: &[Value],
         types: &[Value],
     ) -> Result<Elaboration, Error> {
-        match term {
+        #[cfg(feature = "std")]
+        let start = self.metas.len();
+        let mut elab = match term {
             Expr::Var(level) => {
                 if let Some(ty) = types.get(level.0) {
                     let mut usages = vec![Quantity::Zero; depth.max(level.0 + 1)];
@@ -1069,7 +1150,13 @@ impl<'a> Checker<'a> {
             Expr::IdType { ty, lhs, rhs } => self.synth_identity(ty, lhs, rhs, depth, env, types),
             Expr::Refl(x) => self.synth_refl(x, depth, env, types),
             Expr::J { mot, base, target } => self.synth_j(mot, base, target, depth, env, types),
+        }?;
+        elab.ty = self.type_head(elab.ty);
+        #[cfg(feature = "std")]
+        if matches!(elab.ty, Value::Universe(_) | Value::IdType(..)) {
+            self.erase_captures(start);
         }
+        Ok(elab)
     }
 
     fn synth_formation(
@@ -1215,18 +1302,19 @@ impl<'a> Checker<'a> {
         #[cfg(feature = "std")]
         let mut implicits_to_insert = Vec::new();
         #[cfg(feature = "std")]
-        while let Value::Pi(plic, _decl_q, dom, cod) = f_elab.ty.clone() {
+        while let Value::Pi(plic, implicit_q, dom, cod) = f_elab.ty.clone() {
             if plic == crate::ast::Plicity::Implicit && plicity == crate::ast::Plicity::Explicit {
                 if let Some(turbine) = self.turbine {
                     let meta_val_id = turbine.new_meta_in_context(env.len());
                     let meta_val = Value::Meta(meta_val_id, env.to_vec());
-                    f_elab.ty = cod.instantiate(self.ast, meta_val, self.turbine);
+                    f_elab.ty = self.type_head(cod.instantiate(self.ast, meta_val, self.turbine));
                     implicits_to_insert.push(meta_val_id);
                     self.metas.push(MetaRecord {
                         expr,
                         meta: meta_val_id,
                         context: types.to_vec(),
                         expected: *dom,
+                        restrictions: (implicit_q != Quantity::Zero).then(Vec::new),
                     });
                     continue;
                 }
@@ -1269,7 +1357,13 @@ impl<'a> Checker<'a> {
                     found: plicity,
                 });
             }
+            #[cfg(feature = "std")]
+            let start = self.metas.len();
             let mut arg_elab = self.check(argument, *dom, depth, env, types)?;
+            #[cfg(feature = "std")]
+            if decl_q == Quantity::Zero {
+                self.erase_captures(start);
+            }
 
             // Multiply argument usages by the Pi declared quantity
             for u in arg_elab.usages.iter_mut() {
@@ -1437,7 +1531,7 @@ impl<'a> Checker<'a> {
                 });
             }
             let var = Value::Neutral(crate::eval::Neutral::Var(Level(depth + offset)));
-            ty = codomain.instantiate(self.ast, var, self.turbine);
+            ty = self.type_head(codomain.instantiate(self.ast, var, self.turbine));
         }
         if !matches!(ty, Value::Universe(_)) {
             return Err(Error::TypeMismatch {
@@ -1526,7 +1620,14 @@ impl<'a> Checker<'a> {
                     self.turbine,
                 );
 
+                #[cfg(feature = "std")]
+                let start = self.metas.len();
                 let mut s_body_elab = self.check(s_body2, mot_succ_n, depth + 2, &env2, &types2)?;
+                #[cfg(feature = "std")]
+                {
+                    self.restrict_captures(start, depth, q_n);
+                    self.restrict_captures(start, depth + 1, q_ih);
+                }
                 let obs_ih = s_body_elab
                     .usages
                     .get(depth + 1)

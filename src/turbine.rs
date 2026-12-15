@@ -490,6 +490,14 @@ impl TurbineEngine {
             .map(|entry| entry.ctx_len)
     }
 
+    /// Snapshot a solution and its sorted free levels under a single read lock.
+    #[cfg(feature = "std")]
+    pub(crate) fn solution_with_levels(&self, meta: MetaId) -> Option<(Value, Vec<usize>)> {
+        let ctx = self.meta_ctx.read().unwrap_or_else(|e| e.into_inner());
+        let solution = ctx.get(meta.0)?.solution.as_ref()?;
+        Some((solution.value.clone(), solution.free_levels.clone()))
+    }
+
     /// The solution committed for `meta`, in the context `meta` was created under.
     #[cfg(feature = "std")]
     pub(crate) fn solution_value(&self, meta: MetaId) -> Option<Value> {

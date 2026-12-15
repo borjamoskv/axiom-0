@@ -454,6 +454,7 @@ fn unreadable_meta_requires_an_unapplied_universe_bound() {
         meta,
         context: vec![Value::Universe(1)],
         expected: var,
+        restrictions: Some(Vec::new()),
     });
     let occurrence = Value::Meta(meta, vec![Value::Universe(0)]);
     assert!(matches!(
@@ -590,4 +591,107 @@ fn application_resumes_a_conditional_saved_before_solving_its_guard() {
     assert!(turbine.solve_meta(guard, Value::True));
     assert_eq!(call(function), Value::True);
     assert_eq!(turbine.force(&ast, blocked), Value::True);
+}
+
+#[test]
+fn inferred_arguments_cannot_restore_an_erased_variable() {
+    for argument in [
+        "((fn y -> fn p -> y) : fn (y : Nat) -> fn (p : Id(Nat, y, x)) -> Nat) ? refl(x)",
+        "((fn {y} -> fn p -> y) : fn {y : Nat} -> fn (p : Id(Nat, y, x)) -> Nat) refl(x)",
+    ] {
+        let source = format!("(fn :^0 x -> {argument}) : fn :^0 (x : Nat) -> Nat");
+        let result = elaborate(&source);
+        assert!(
+            matches!(
+                result,
+                Err(Error::UsageMismatch {
+                    declared: Quantity::Zero,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn inferred_function_and_pair_types_support_immediate_elimination() {
+    for source in [
+        format!("{IDENTITY} ((fn x -> x) : Nat -> Nat) Z"),
+        format!("({IDENTITY} ((Z,True) : sigma (n : Nat) * Bool)).1"),
+        format!("({IDENTITY} ((True,Z) : sigma (b : Bool) * Nat)).2"),
+        format!("J(fn y -> fn p -> Nat, Z, {IDENTITY} refl(Z))"),
+    ] {
+        let result = elaborate(&source);
+        assert!(
+            matches!(
+                result,
+                Ok(Elaboration {
+                    ty: Value::NatType,
+                    ..
+                })
+            ),
+            "{source} {result:?}"
+        );
+    }
+}
+
+#[test]
+fn inferred_arguments_do_not_duplicate_linear_variables() {
+    let source = "(fn :^1 x -> (x, ((fn {y} -> fn p -> y) : fn {y : Nat} -> fn (p : Id(Nat,y,x)) -> Nat) refl(x))) : fn :^1 (x : Nat) -> sigma :^1 (n : Nat) * Nat";
+    let result = elaborate(source);
+    assert!(
+        matches!(
+            result,
+            Err(Error::UsageMismatch {
+                declared: Quantity::One,
+                observed: Quantity::Omega,
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn erased_and_closed_inference_preserves_quantities() {
+    for source in [
+        "(fn :^0 x -> ((fn :^0 y -> fn p -> Z) : fn :^0 (y : Nat) -> fn (p : Id(Nat,y,x)) -> Nat) ? refl(x)) : fn :^0 (x : Nat) -> Nat",
+        "(fn :^0 x -> ((fn :^0 {y} -> fn p -> Z) : fn :^0 {y : Nat} -> fn (p : Id(Nat,y,x)) -> Nat) refl(x)) : fn :^0 (x : Nat) -> Nat",
+        "(fn :^0 x -> ((fn y -> fn p -> y) : fn (y : Nat) -> fn (p : Id(Nat,y,Z)) -> Nat) ? refl(Z)) : fn :^0 (x : Nat) -> Nat",
+        "(fn :^0 x -> refl(x)) : fn :^0 (x : Nat) -> Id(Nat,?,x)",
+    ] {
+        let result = elaborate(source);
+        assert!(result.is_ok(), "{source} {result:?}");
+    }
+}
+
+#[test]
+fn inferred_step_arguments_respect_erased_predecessors() {
+    let result = elaborate(
+        "ind(fn n -> Nat, Z, fn :^0 x -> fn ih -> ((fn y -> fn p -> y) : fn (y : Nat) -> fn (p : Id(Nat,y,x)) -> Nat) ? refl(x), S(Z))",
+    );
+    assert!(
+        matches!(
+            result,
+            Err(Error::UsageMismatch {
+                declared: Quantity::Zero,
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn inferred_open_arguments_report_external_dependencies() {
+    let source = "((fn y -> fn p -> y) : fn (y : Nat) -> fn (p : Id(Nat,y,x)) -> Nat) ? refl(x)";
+    let mut ast = Ast::new();
+    let tokens = Lexer::new(source).tokenize_all().unwrap();
+    let root = Parser::new(&tokens, &mut ast, &["x".into()])
+        .parse_expression()
+        .unwrap();
+    let engine = TurbineEngine::for_ast(&ast);
+    let result = synthesize_with_turbine(&ast, root, &[Value::NatType], &engine).unwrap();
+    assert_eq!(result.usages, vec![Quantity::Omega]);
 }
