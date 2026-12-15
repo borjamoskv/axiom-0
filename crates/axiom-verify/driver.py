@@ -50,7 +50,7 @@ def load_record(blob):
         raise ValueError("invalid or oversized source")
     sig = obj["signature"]
     if len(sig) > 4096 or not re.fullmatch(
-            r"[A-Za-z][A-Za-z_0-9]*(?: 1?(?:Nat|Bool)){1,128} -> (?:Nat|Bool)", sig):
+            r"[A-Za-z][A-Za-z_0-9]*(?: 1?(?:Nat|Bool)){1,512} -> (?:Nat|Bool)", sig):
         raise ValueError("invalid scalar contract")
     name = sig.split()[0]
     if (name in RESERVED or re.fullmatch(r"u?int(?:_least|_fast)?(?:8|16|32|64|max|ptr)_t", name)
@@ -97,7 +97,7 @@ def verify_lean(model, obj):
         (root / "program.c").write_bytes(obj["c99"].encode())
         policy = obj["delta"]
         spec = ["-", "-", "-"] if policy is None else list(map(str, policy))
-        cmd = ["lean", "-j2", "-DwarningAsError=true", "--run", "Trusted.lean",
+        cmd = ["lean", "-j1", "-DElab.async=false", "-DwarningAsError=true", "--run", "Trusted.lean",
                obj["signature"], *spec]
         env = os.environ.copy()
         env.pop("LEAN_PATH", None)

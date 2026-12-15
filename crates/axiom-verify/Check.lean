@@ -106,22 +106,36 @@ def leaf (s : String) : Except String Term := do
     if s.startsWith "n" && n < 2^64 then return .number n
     throw "invalid operand"
 
+-- Bound tree height independently of the total witness work budget.
+def maxDepth : Nat := 512
+
 def decode (source : String) : Except String Term := do
-  let "// AXIOM-0 usage-v1" :: rest := source.splitOn "\n" | throw "missing usage-v1 witness"
+  let header := "// AXIOM-0 usage-v1\n"
+  unless source.startsWith header do throw "missing usage-v1 witness"
   let mut stack : List (Term × Nat) := []
   let mut count := 0
-  for line in rest do
+  -- Never split the C payload into a second collection of strings.
+  let mut pending := 0
+  for line in (source.drop header.length).split '\n' do
     unless line.startsWith "//| " do break
     count := count + 1
     if count > 65536 then throw "witness too large"
     let op := (line.drop 4).toString
+    -- A ternary postfix tree of height h has at most 2h-1 pending
+    -- operands. Reject malformed streams before building an unbounded list.
+    pending := match op with
+      | "S" => pending
+      | "A" => pending - 1
+      | "I" | "R" => pending - 2
+      | _ => pending + 1
+    if pending > 2 * maxDepth - 1 then throw "witness stack too large"
     stack ← match op, stack with
       | "S", (x,h)::xs => pure ((.succ x,h+1)::xs)
       | "I", (n,f)::(y,g)::(c,h)::xs => pure ((.branch c y n, max f (max g h)+1)::xs)
       | "A", (b,g)::(a,h)::xs => pure ((.apply a b, max g h+1)::xs)
       | "R", (s,f)::(t,g)::(b,h)::xs => pure ((.fold b t s, max f (max g h)+1)::xs)
       | _, xs => do pure (((← leaf op),1)::xs)
-    if stack.head?.any (fun entry => entry.2 > 128) then throw "witness too deep"
+    if stack.head?.any (fun entry => entry.2 > maxDepth) then throw "witness too deep"
   let [(e,_)] := stack | throw "expected one complete expression"
   return e
 
@@ -134,7 +148,8 @@ structure Render where
 structure Value where
   text : String
   ty : Ty
-  refs : List Nat := []
+  -- A bit is set only after a successful environment lookup.
+  refs : Nat := 0
 
 abbrev Emit := StateT Render (Except String)
 
@@ -158,51 +173,68 @@ def u64 (s : String) := "uint64_t " ++ s
 
 -- Reconstruct each helper's actual free levels independently of the usage
 -- analysis. Passing a value to an unused binder is still a syntactic capture.
-def captures (d : Nat) (v : Value) := (List.range d).filter v.refs.contains
+def captures (d : Nat) (v : Value) := (List.range d).filter v.refs.testBit
 
-def emit (stem : String) (env : List Ty) : Term → Emit Value
+-- Reconstruct the compiler's parenthesis budget from the witness alone.
+-- A split starts a fresh expression. Its name is assigned after all nested
+-- helpers and it captures exactly the live outer levels in ascending order.
+def maxParens : Nat := 254
+def innerNest (nest : Nat) := if nest ≥ maxParens then 0 else nest
+def outerRefs (d refs : Nat) := refs &&& ((1 <<< d) - 1)
+
+def finish (stem : String) (d nest : Nat) (v : Value) : Emit Value := do
+  if nest < maxParens then return v
+  let free := (captures d v).map x
+  let name ← fresh (stem ++ "_part_")
+  let params := if free.isEmpty then "void" else join (free.map u64)
+  helper name params (ret v.text)
+  return { v with text := name ++ "(" ++ join free ++ ")" }
+
+def emit (stem : String) (env : Array Ty) (nest : Nat) : Term → Emit Value
   | .number n => do
     tag ("n" ++ toString n)
-    return ⟨toString n ++ "ULL", .nat, []⟩
+    return ⟨toString n ++ "ULL", .nat, 0⟩
   | .bit b => do
     tag (if b then "T" else "F")
-    return ⟨toString b, .bool, []⟩
-  | .unit => do tag "U"; return ⟨"0ULL", .unit, []⟩
-  | .erased => do tag "E"; return ⟨"0ULL", .erased, []⟩
+    return ⟨toString b, .bool, 0⟩
+  | .unit => do tag "U"; return ⟨"0ULL", .unit, 0⟩
+  | .erased => do tag "E"; return ⟨"0ULL", .erased, 0⟩
   | .var l => do
     let some ty := env[l]? | throw "unbound level"
     tag ("v" ++ toString l)
-    return ⟨x l, ty, [l]⟩
+    return ⟨x l, ty, 1 <<< l⟩
   | .succ a => do
-    let v ← emit stem env a
+    let v ← emit stem env (innerNest nest + 1) a
     unless v.ty == .nat do throw "successor expects Nat"
     tag "S"
     modify fun r => { r with successor := true }
-    return {v with text := stem ++ "_succ(" ++ v.text ++ ")"}
+    finish stem env.size nest {v with text := stem ++ "_succ(" ++ v.text ++ ")"}
   | .branch c y n => do
-    let test ← emit stem env c
-    let yes ← emit stem env y
-    let no ← emit stem env n
+    let child := innerNest nest + 2
+    let test ← emit stem env child c
+    let yes ← emit stem env child y
+    let no ← emit stem env child n
     unless test.ty == .bool && yes.ty == no.ty do throw "invalid branch types"
     tag "I"
     let code := "((" ++ test.text ++ ") ? (" ++ yes.text ++ ") : (" ++ no.text ++ "))"
-    return ⟨code, yes.ty, test.refs ++ yes.refs ++ no.refs⟩
+    finish stem env.size nest ⟨code, yes.ty, test.refs ||| yes.refs ||| no.refs⟩
   | .apply a b => do
-    let d := env.length
-    let arg ← emit stem env a
-    let body ← emit stem (env ++ [arg.ty]) b
+    let d := env.size
+    let arg ← emit stem env (innerNest nest + 1) a
+    let body ← emit stem (env.push arg.ty) 0 b
     let free := captures d body
     let name ← fresh (stem ++ "_apply_")
-    let ignoreArg := if body.refs.contains d then "" else unused d
+    let ignoreArg := if body.refs.testBit d then "" else unused d
     helper name (join ((free ++ [d]).map (u64 ∘ x))) (ignoreArg ++ ret body.text)
     tag "A"
-    return ⟨name ++ "(" ++ join (free.map x ++ [arg.text]) ++ ")", body.ty, free ++ arg.refs⟩
+    finish stem d nest ⟨name ++ "(" ++ join (free.map x ++ [arg.text]) ++ ")", body.ty,
+      outerRefs d body.refs ||| arg.refs⟩
   | .fold b t s => do
-    let d := env.length
+    let d := env.size
     let name ← fresh (stem ++ "_natrec_")
-    let base ← emit stem env b
-    let target ← emit stem env t
-    let step ← emit stem (env ++ [.nat, base.ty]) s
+    let base ← emit stem env (innerNest nest + 1) b
+    let target ← emit stem env (innerNest nest + 1) t
+    let step ← emit stem ((env.push .nat).push base.ty) 0 s
     unless target.ty == .nat && base.ty == step.ty do throw "invalid fold types"
     let free := captures d step
     let params := join ((free.map x ++ ["_base", "_target"]).map u64)
@@ -213,17 +245,18 @@ def emit (stem : String) (env : List Ty) : Term → Emit Value
       acc ++ " = " ++ step.text ++ ";\n    }\n" ++ ret acc)
     tag "R"
     let args := join (free.map x ++ [base.text, target.text])
-    return ⟨name ++ "(" ++ args ++ ")", base.ty, free ++ base.refs ++ target.refs⟩
+    finish stem d nest ⟨name ++ "(" ++ args ++ ")", base.ty,
+      outerRefs d step.refs ||| base.refs ||| target.refs⟩
 
 def ctype (ty : Ty) := if ty == .bool then "bool" else "uint64_t"
 
 def document (req : Request) (term : Term) : Except String ByteArray := do
   let stem := "axiom0_" ++ req.name
-  let (body, r) ← (emit stem req.params term).run {}
+  let (body, r) ← (emit stem req.params.toArray 0 term).run {}
   unless body.ty == req.result do throw "result type mismatch"
   let args := join (req.params.zipIdx.map fun (ty,i) => ctype ty ++ " " ++ x i)
   let unusedArgs := String.join ((List.range req.params.length).map fun i =>
-    if body.refs.contains i then "" else unused i)
+    if body.refs.testBit i then "" else unused i)
   let succ := if r.successor then "static inline uint64_t " ++ stem ++
       "_succ(uint64_t n) {\n    return n == UINT64_MAX ? n : n + 1ULL;\n}\n\n" else ""
   let code := r.tokens ++ "// Generated by AXIOM-0's scalar C99 backend.\n" ++

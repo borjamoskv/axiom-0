@@ -245,7 +245,7 @@ def definition (req : Request) : Parse Program := do
   let mut params := #[]
   let mut linear := #[]
   let mut binders := #[]
-  for _ in [:128] do
+  for _ in [:maxDepth] do
     unless (← peek) == "fn" do break
     let q ← domain
     let ty ← scalar
@@ -265,7 +265,7 @@ def definition (req : Request) : Parse Program := do
     let kind := if q == .zero then Kind.erased else Kind.scalar ty
     scope := put scope x.name (some kind)
     if q != .zero then names := names.push x.name
-  let body ← expression 128 false
+  let body ← expression maxDepth false
   expect ";"
   unless (← get).isEmpty do throw "trailing source tokens"
   match infer scope body with

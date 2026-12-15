@@ -1,3 +1,10 @@
+-- First file of both verifier bundles. Load only the required Init modules.
+prelude
+import Init.Data.String
+import Init.System.IO
+import Init.Omega
+import Init.Tactics
+
 -- The resource algebra for one fixed input. A trace records how many
 -- references survive selection, substitution and each iteration of a loop.
 namespace Usage

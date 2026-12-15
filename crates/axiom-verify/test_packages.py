@@ -68,6 +68,63 @@ class Packages(unittest.TestCase):
         self.assertEqual(set(self.obj), {"format", "signature", "source", "c99", "delta"})
         self.assertEqual(set(p.name for p in self.root.glob("*.lean")), set())
 
+    def test_deep_certificate_and_independent_depth_boundary(self):
+        def source(n):
+            return ("let deep : fn :^1 (x : Nat) -> Nat = fn :^1 x -> "
+                    + "S(" * n + "x" + ")" * n + ";\n")
+
+        src = self.root / "deep.ax"
+        pkg = self.root / "deep.axp"
+        dest = self.root / "deep.c"
+        src.write_text(source(509))
+        bound = ["--delta", "0", "509", "509"]
+        expect = ["--expect", "deep 1Nat -> Nat"]
+        execute([*COMPILER, "--certify", "deep", src, pkg, *bound])
+        digest = sha256(pkg.read_bytes()).hexdigest()
+        report = json.loads(execute([*self.verify, pkg, *expect, *bound, "--source", src,
+                                     "--sha256", digest, "--emit-c", dest, "--json"], self.root))
+        self.assertEqual(report["status"], "verified")
+        self.assertEqual(report["c99_sha256"], sha256(dest.read_bytes()).hexdigest())
+        obj = json.loads(pkg.read_bytes())
+        self.assertEqual(dest.read_text(), obj["c99"])
+        self.assertIn("axiom0_deep_part_1", obj["c99"])
+        main = self.root / "main.c"
+        main.write_text('#include "deep.c"\nint main(void) { return deep(0) != 509ULL || '
+                        'deep(UINT64_MAX - 1ULL) != UINT64_MAX; }\n')
+        exe = self.root / "deep"
+        execute([os.environ.get("CC", "cc"), "-std=c99", "-Wall", "-Wextra", "-Werror",
+                 main, "-o", exe], self.root)
+        execute([exe], self.root)
+
+        # The producer also counts the annotation and lambda. Extend the
+        # innermost helper independently to reach exactly 512 witness levels.
+        leaf = "//| v0\n"
+        inner = "return axiom0_deep_succ(x_0);"
+        extra = "return axiom0_deep_succ(axiom0_deep_succ(axiom0_deep_succ(x_0)));"
+        c = obj["c99"].replace(leaf, leaf + "//| S\n" * 2, 1).replace(inner, extra, 1)
+        exact = dict(obj, source=source(511), c99=c, delta=[0, 511, 511])
+        pkg.write_bytes(canonical(exact))
+        execute([*self.verify, pkg, *expect, "--delta", "0", "511", "511"], self.root)
+        self.reject(canonical(dict(exact, source=source(512))), "source nesting limit exceeded")
+        overflow = c.replace(leaf, leaf + "//| S\n", 1)
+        self.reject(canonical(dict(exact, c99=overflow)), "witness too deep")
+        tampered = c.replace(extra, inner, 1)
+        self.reject(canonical(dict(exact, c99=tampered)), "source and residual program disagree")
+
+    def test_deep_branch_captures_and_postfix_stack(self):
+        # A right-nested conditional holds two operands per pending branch.
+        code = ("let choose : fn :^1 (x : Nat) -> fn (b : Bool) -> Nat = "
+                "fn :^1 x -> fn b -> " + "if b then x else " * 508 + "x;\n")
+        pkg = self.root / "choose.axp"
+        execute([*COMPILER, "--certify", "choose", "-", pkg], data=code.encode())
+        obj = json.loads(pkg.read_bytes())
+        call = "axiom0_choose_part_0(x_0, x_1)"
+        self.assertIn(call, obj["c99"])
+        changed = obj["c99"].replace(call, "axiom0_choose_part_0(x_1, x_0)", 1)
+        self.reject(canonical(dict(obj, c99=changed)), "source and residual program disagree")
+        overflow = "// AXIOM-0 usage-v1\n" + "//| v0\n" * 1024
+        self.reject(canonical(dict(obj, c99=overflow)), "witness stack too large")
+
     def test_stdin_determinism(self):
         path = self.root / "again.axp"
         execute([*COMPILER, "--certify", "advance_block", "-", path, *DELTA], data=self.ax.read_bytes())
