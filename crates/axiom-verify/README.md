@@ -8,8 +8,8 @@ Lean proofs in readable form.
 
 ## Producer
 
-Use the repository's Rust toolchain, Python 3 and Lean 4.36.0. With elan,
-set `ELAN_TOOLCHAIN=leanprover/lean4:v4.36.0` for repeatable tool selection.
+Use the repository's Rust toolchain, Python 3 and Lean 4.36.0. To select
+Lean 4.37.0, install both versions with elan as described below.
 The following commands start in the repository root and use fresh output paths.
 
 ```sh
@@ -36,13 +36,35 @@ failed check produces no new package. Existing package and C paths are never
 overwritten. The Rust API `erasure::prepare_certificate` only prepares
 inputs for this process.
 
+## Lean 4.37 compatibility
+
+Lean 4.37 uses `Classical.choice` in the standard library definition of
+`WellFounded.fixF`. This dependency reaches the verifier through ordinary
+list and bit operations. A 4.37 transcript alone cannot certify a package
+under the existing axiom policy.
+
+```sh
+elan toolchain install leanprover/lean4:v4.36.0
+elan toolchain install leanprover/lean4:v4.37.0
+export ELAN_TOOLCHAIN=leanprover/lean4:v4.37.0
+```
+
+With 4.37 selected, issuance and verification run the same embedded model
+on the same input snapshot twice, sequentially. The authoritative 4.36.0
+run must pass the original checks for all eight theorems. The additional
+4.37 run must agree on every verdict and theorem, allowing only the extra
+`Classical.choice` dependency in that second transcript. A missing proof
+toolchain, an incomplete report or disagreement prevents publication.
+The driver never installs a toolchain or changes the global default.
+Selecting 4.36.0 directly requires only that version and runs once.
+
 ## Recipient
 
 Obtain the verifier through a trusted channel independent of the package.
 Use a trusted Python 3 and Lean installation. You can inspect the complete
 checker by opening `axverify.py` as text. No Rust, C compiler, repository,
 third-party Python packages or network service is needed to verify a package
-once the selected Lean toolchain is installed.
+once the required local toolchains are installed.
 
 ```sh
 python3 -I axverify.py advance.axp --source advance.ax --expect 'advance_block 1Nat Bool -> Nat' --delta 0 1 2 --emit-c advance.c
@@ -127,6 +149,8 @@ python3 -B crates/checked-audio/verify.py
 python3 -B validate.py
 ```
 
+GitHub Actions runs the first suite separately on 4.36.0 and 4.37.0 for
+pull requests and pushes to `main`. Both jobs run even if one fails.
 The first suite checks the real compiler, the separately exported checker,
 reproducibility, negative controls and preservation of existing files.
 The second adds native comparisons and an SMT check of the optimized audio

@@ -237,7 +237,7 @@ def verify_exports(tmp, source, wrong):
     case("wrong_name", generated, "another 1Nat Bool -> Nat", different)
     case("wrong_result", generated, "advance_block 1Nat Bool -> Bool", "result type mismatch")
     case("bad_opcode", generated.replace("//| I", "//| ?", 1), spec, "unknown operand")
-    case("deep", generated.replace("//| I\n", "//| I\n" + "//| S\n" * 128),
+    case("deep", generated.replace("//| I\n", "//| I\n" + "//| S\n" * 512),
          spec, "witness too deep")
     expected = [f"REJECT {i} {reason}" if reason else f"PASS {i}"
                 for i, (_, _, _, reason) in enumerate(entries, 1)]

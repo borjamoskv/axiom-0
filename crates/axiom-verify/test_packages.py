@@ -192,6 +192,36 @@ class Packages(unittest.TestCase):
         fake.chmod(0o700)
         self.reject(self.package, "unexpected proof transcript", env=dict(os.environ, PATH=str(self.root)))
 
+    def test_lean_437_never_substitutes_for_the_strict_proof(self):
+        # Exercise the exported verifier, including its subprocess boundary.
+        # Both transcripts look complete and both tools can claim success.
+        import runpy
+        names = runpy.run_path(str(HERE / "driver.py"))["THEOREMS"]
+        strict = "".join(f"'{name}' depends on axioms: [propext]\n" for name in names)
+        extra = strict.replace("[propext]", "[propext, Classical.choice]")
+        verdict = "PASS translation usage bytes delta\n"
+        with tempfile.TemporaryDirectory() as folder:
+            env = dict(os.environ, PATH=folder)
+            lean = Path(folder) / "lean"
+            elan = Path(folder) / "elan"
+
+            def stub(path, transcript):
+                version = 'if [ "$1" = --version ]; then echo "Lean (version 4.37.0, test)"; exit 0; fi'
+                path.write_text("#!/bin/sh\n" + version + "\n/bin/cat <<'END'\n" + transcript + "END\n")
+                path.chmod(0o700)
+
+            stub(lean, extra + verdict)
+            self.reject(self.package, "requires elan", env=env)
+            stub(elan, extra + verdict)
+            self.reject(self.package, "unexpected axiom report", env=env)
+            stub(elan, strict + verdict)
+            stub(lean, extra + "PASS translation usage bytes\n")
+            self.reject(self.package, "transcript disagrees", env=env)
+            stub(lean, extra.replace("Classical.choice", "sorryAx") + verdict)
+            self.reject(self.package, "transcript disagrees", env=env)
+            stub(lean, verdict)
+            self.reject(self.package, "incomplete Lean 4.37 transcript", env=env)
+
     def test_fold_invariant_and_erased_parameter_numbering(self):
         repeat = self.root / "repeat.axp"
         execute([*COMPILER, "--certify", "repeat_step", AUDIO / "fold.ax", repeat,
